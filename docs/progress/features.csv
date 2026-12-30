@@ -62,6 +62,7 @@ engine,config,authority over positions opened elsewhere,verified,odd/tasks/phase
 engine,config,json accounts and instruments,verified,odd/tasks/gateway-v1.md#S3,crates/tickbrew-proto/src/config.rs,
 engine,link,end of the replay and what became of a command,verified,odd/tasks/phase2-engine-reconnect.md#S2,crates/tickbrew-engine/src/server.rs;crates/tickbrew-engine/src/node.rs;docs/protocol-v1.md,
 engine,link,late commands refused as expired,verified,odd/tasks/phase2-engine-reconnect.md#S2,crates/tickbrew-engine/src/node.rs;crates/tickbrew-gateway/src/adapter.rs;docs/engine-reconnect.md,
+engine,link,outlives its gateway and is taken back,incomplete,odd/tasks/phase2-engine-outlives.md#S3,crates/tickbrew-engine/src/lib.rs;crates/tickbrew-engine/src/identity.rs;docs/engine-outlives-gateway.md,
 engine,link,scheduler yield,verified,odd/tasks/lag-followups.md#S1,crates/tickbrew-engine/src/server.rs,
 engine,link,state of each venue link announced,verified,odd/tasks/phase2-clx-netting.md#S13,crates/tickbrew-engine/src/node.rs;docs/protocol-v1.md,
 engine,order-emulation,crossed emulated stop release,verified,odd/tasks/phase1-emulator.md#S9,crates/tickbrew-engine/tests/protocol.rs;docs/client-core-contract.md,

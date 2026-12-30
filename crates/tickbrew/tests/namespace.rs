@@ -93,6 +93,9 @@ fn hello() -> EngineMessage {
             Some("Euro vs US Dollar"),
             &["CT-1", "CT-2", "SIM-9"],
         )],
+        outlives: None,
+        started_at: None,
+        config_digest: None,
     }
 }
 

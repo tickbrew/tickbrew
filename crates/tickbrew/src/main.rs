@@ -57,12 +57,14 @@ fn main() {
 }
 
 /// `tickbrew engine <flags>`: the engine, with the same flags and exit codes as `tickbrew-engine`.
-fn engine(args: Vec<OsString>) -> i32 {
+/// Exits directly while holding the returned settings-file lock guard so the lock is released only by the OS
+/// when the process terminates.
+fn engine(args: Vec<OsString>) -> ! {
     let args = match tickbrew_engine::args::Args::parse(args) {
         Ok(args) => args,
         Err(e) => {
             eprintln!("tickbrew engine: {e}\n{}", tickbrew_engine::args::USAGE);
-            return 2;
+            std::process::exit(2);
         }
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -72,14 +74,16 @@ fn engine(args: Vec<OsString>) -> i32 {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("tickbrew engine: {e}");
-            return 1;
+            std::process::exit(1);
         }
     };
-    match runtime.block_on(tickbrew_engine::run(args)) {
+    let (result, _lock) = runtime.block_on(tickbrew_engine::run(args));
+    let code = match result {
         Ok(code) => code,
         Err(e) => {
             eprintln!("tickbrew engine: {e:#}");
             1
         }
-    }
+    };
+    std::process::exit(code);
 }

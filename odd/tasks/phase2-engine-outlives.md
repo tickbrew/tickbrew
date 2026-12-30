@@ -1,0 +1,43 @@
+# Phase 2: an engine that outlives its Gateway
+
+Objective: a Gateway that dies or freezes is replaced without stopping the engine, which goes on with its orders and held stops.
+Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-risk`. Test runner: `cargo test` (`CARGO_BUILD_JOBS=2`) with Valkey, in the build worktrees.
+
+## Specs
+
+- **S1 - Origin and design.** Step 2 of `docs/gateway-recovery.md` and the decisions of L1. Contract: `docs/engine-outlives-gateway.md`; its § Not in this feature is out of scope.
+- **S2 - Engine.** Own session, lifeline only until it is ready, orderly stop by signal, `config_digest` and `outlives` in `hello`.
+- **S3 - Taken back.** `serve` finds a living engine and takes it back, or does what § The Gateway says for each other case; never two engines.
+- **S4 - Stop.** A requested stop ends both in order; `tickbrew engine-stop` ends an engine that is alone.
+- **S8 - Order of the previous server.** A new server tells how a command of the previous one ended, by its command, asking the engine.
+- **S5 - Frozen.** The guard tells at 30 s and kills at 60 s, only a server whose engine outlives it.
+- **S6 - Replaceable.** `tickbrew engine-config`; the systemd and container examples keep the engine alive without the guard being needed by anything.
+- **S7 - Proof.** The cases of § How it is proven of the contract.
+
+## Tasks
+
+| Task | Specs | Route | Risk | Status |
+| --- | --- | --- | --- | --- |
+| V0 | S1 | design: cross review of the contract by the other provider | none | reviewed and corrected (L2, L3) |
+| V1 | S2 | engine: lifeline, signals, `hello`; the shared digest | items 3, 4 | done, Gemini (`c0f1066`) |
+| V2 | S2-S4 | `serve`: engine in a session of its own, stopped in order; find, take back and watch an engine that is not its child | items 3, 4 | in progress, Sonnet |
+| V3 | S4 | `tickbrew engine-stop` | items 3, 4 | pending |
+| V3b | S8 | Gateway: read an order of the previous server by its command | item 3 | pending |
+| V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | pending |
+| V5 | S6, S7 | `tickbrew engine-config`, examples and proofs of the whole | none | pending |
+| V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | pending |
+
+## Log
+
+- **L1 (2026-12-29), decisions of the maintainer.** Request, verbatim: "Después, propónme el diseño del paso 2 (que el motor sobreviva al servidor) antes de escribir código." By choice of options:
+  - Stop: "Se detienen los dos (Recomendado)". Engine alone: "Sin límite (Recomendado)". Frozen: "Avisa a 30 s, mata a 60 s (Recomendado)".
+- **L2 (2026-12-29), V0: review of the design by Neon.** 4 blockers, 4 majors, 3 minors, all taken. The first was read in the source by the orchestrator (`adapter.rs`, `link.rs`, `server.rs` of the engine): a new server answers `404` for a command of the previous one, so the promise that the engine settles an `unknown`
+  did not hold for an order that had ended; it became S8. The others: the digest did not cover the state directory; a signal to a number of process given to another program; `engine-stop` without the state directory or the locks of `serve`; cases missing in the table of the Gateway; a foreign engine in the place of one taken back;
+  a guard that could not kill its own child with the queue of the health socket full, or that would restart a server asked to stop; and the systemd example without its command nor its way to stop both.
+- **L3 (2026-12-29), recheck of V0 by Neon.** 9 of 11 fixed. The other two and what the correction had brought (2 blockers, 2 majors, 1 minor in all) are corrected in the contract: the guard takes the handle of a watched server while it answers, not when its socket may be full; a refused command has no order to show, so the answer has a
+  shape of its own; a foreign engine in the same state directory; the clock of `started_at` and the shape of `not_received`; the end of the guard when its server did not end well. This last correction was read by the orchestrator, without a third review: each unit of code has its own.
+- **L4 (2026-12-29), permission to write code.** By choice of options: "Sí, construir todo (Recomendado)": V1 to V5 in local commits, the other provider reviews, suites with Valkey; it stops before publishing, merging or the demo account.
+- **L5 (2026-12-29), V1 written and reviewed** (`c0f1066`, Gemini; review by a Sonnet sub-agent: 0 blockers, 1 major, 8 minors, all taken). The major: the digest now fails to compile when a field is added and nobody decides about it.
+  - The correction made a stop during the reading of the files end with `0` even with a wrong configuration, because its prompt asked for "at once"; two older tests showed it in the suite. Now the engine waits 1 s at most for that reading: an error keeps its status, a blocked one ends with `0`.
+  - The two correction batches were read by the orchestrator and run, without another cross review. Suite: passed 1843 failed 0, Valkey 11 of 11, clippy and fmt clean.
+  - Accepted limit: that the settings lock is held between the return of `run` and the end of the process is proven inside the process, not from outside.

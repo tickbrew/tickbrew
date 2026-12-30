@@ -218,6 +218,16 @@ Sent once, first, after a connection is accepted.
   configuration reports them.
 - Accounts whose name parts are known only after connecting (cTrader) are not in `hello`; they arrive in
   `account_update`.
+- Optional identity fields (omitted by older engines; a line without them still decodes):
+  - `outlives`: `true` when the engine was started with `--outlive-parent`; absent otherwise.
+  - `started_at`: wall-clock time when the engine process started, in integer nanoseconds of the Unix epoch (not
+    the monotonic `host_clock_ns`). Always sent by current engines.
+  - `config_digest`: lowercase hexadecimal BLAKE3 digest over the canonical engine identity (the parsed
+    configuration with defaults materialized, `--seed`, `--interval-ms`, `--fault`, `--outlive-parent`, and
+    the paths of `--settings-file`, the winning `--script` for each symbol, `--command-log`, and
+    `ctrader.credentials` with their parent directory resolved and their file name kept as given; excluding
+    `--socket`, the `--config` path, `--exit-on-stdin-eof`, and the contents of external files). Always sent
+    by current engines; never logged.
 
 ### `replay_done`
 
@@ -1072,7 +1082,7 @@ commands.
 ```text
 tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms <ms>]
                 [--script <symbol>=<file>]... [--command-log <file>] [--fault exit-after-receive]
-                [--exit-on-stdin-eof] [--settings-file <file>]
+                [--exit-on-stdin-eof [--outlive-parent]] [--settings-file <file>]
 ```
 
 - `--config <file>`: accounts and instruments (see above).
@@ -1088,9 +1098,32 @@ tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms 
   symbol is a usage error.
 - `--command-log <file>`: append one NDJSON line per received command before dispatch.
 - `--exit-on-stdin-eof`: exit with status 0 when standard input reaches end of file. The input is attended from the
-  first moment. Once the engine is ready it stops in order (state saved, the settings file kept until the node has
-  stopped, at most 10 s). During the startup it ends at once, with no socket opened and no command received; the same
-  holds for an input that had already ended.
+  first moment, including while startup reads its files (even if blocked on a FIFO) or starts the node. While
+  `setup` reads and validates its files (including when standard input had already ended), EOF waits at most 1 s for
+  `setup`: if `setup` finishes with an error, the engine keeps that exit status (`2` or `1`) and diagnostic; if
+  `setup` succeeds, it exits with status `0` without starting the node, broker connection or socket, keeping the
+  settings file locked until the process exits; if `setup` is still blocked after 1 s, it exits with status `0`
+  without waiting further. While the node is starting up (before it is ready), EOF ends the engine at once with
+  status `0` and opens no socket. Once the node is ready (including while opening `--command-log`, even if blocked),
+  it stops the node in order (state saved, cache database closed, at most 10 s), removes the socket if it was bound
+  and is still the one this engine bound, and keeps the settings file locked until the process exits.
+- `--outlive-parent`: valid only together with `--exit-on-stdin-eof` (otherwise exit status `2`). Standard input
+  EOF ends the engine only until the socket is bound; once bound, EOF is written once to stderr and changes nothing.
+- Signals (`SIGTERM`, `SIGINT`): orderly stop at any moment, with or without `--outlive-parent`, attended from
+  the first moment. While `setup` reads and validates its files (even if blocked, e.g. on a FIFO), the engine waits
+  at most 1 s for `setup`: if `setup` finishes with an error, it keeps that exit status (`2` or `1`) and diagnostic;
+  if `setup` succeeds, it exits with status `0` without starting the node, broker connection or socket, keeping the
+  settings-file lock until the process exits; if `setup` is still blocked after 1 s, it exits with status `0`
+  without waiting further, keeping any settings-file lock already held until the process exits. While the node is
+  still starting up (before it is ready), it exits at once with status `0`, leaving no socket behind and keeping the
+  settings-file lock until the process exits. Once the node is ready (including while opening `--command-log`, even
+  if blocked, before binding the socket), it stops the node in order (10 s limit; no order, cancel or close is sent;
+  the cache database is closed) without waiting on a blocked command-log open, removes the socket file only if it
+  was bound and its device and inode still match the one this engine bound, and holds the settings-file lock until
+  the process terminates. Additional `SIGTERM`/`SIGINT` signals during that 1 s setup grace wait or during shutdown
+  change nothing.
+- Startup log: when the engine starts to listen on its socket, it writes one line to stderr containing its process
+  id and `run_id` (never `config_digest` or configuration values).
 - `--fault exit-after-receive`: simulation-only fault. After logging the first command, exit with status 70 without
   dispatching or answering. Used to prove the Unknown outcome.
 

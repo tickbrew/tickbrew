@@ -42,6 +42,9 @@ fn hello_line(config: &EngineConfig, run_id: &str) -> String {
         run_id: run_id.into(),
         accounts: config.account_infos(),
         instruments: config.instrument_infos(),
+        outlives: None,
+        started_at: None,
+        config_digest: None,
     })
     .unwrap()
 }

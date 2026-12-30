@@ -3,10 +3,13 @@
 use std::{
     fs::OpenOptions,
     io::Write,
-    os::unix::{fs::FileTypeExt, fs::PermissionsExt, net::UnixStream as StdUnixStream},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        net::UnixStream as StdUnixStream,
+    },
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -40,10 +43,25 @@ enum ClientSlot {
     Live(mpsc::UnboundedSender<String>),
 }
 
+/// Identity fields reported in `hello` once configured by `run`.
+struct HelloIdentity {
+    outlives: bool,
+    started_at: u64,
+    config_digest: String,
+}
+
+/// Device and inode of the Unix socket this engine bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketId {
+    dev: u64,
+    ino: u64,
+}
+
 /// State shared by every connection for the lifetime of the process.
 pub struct Shared {
     config: EngineConfig,
     run_id: String,
+    identity: OnceLock<HelloIdentity>,
     settings: Mutex<crate::settings::SettingsStore>,
     accounts: Vec<AccountDef>,
     node: mpsc::UnboundedSender<NodeCommand>,
@@ -416,6 +434,11 @@ impl Retained {
     }
 }
 
+/// Opens `--command-log` for appending, creating it if absent.
+pub fn open_command_log(path: &Path) -> std::io::Result<std::fs::File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
 impl Shared {
     pub fn new(
         config: EngineConfig,
@@ -425,15 +448,26 @@ impl Shared {
         fault: Option<Fault>,
         exit: mpsc::UnboundedSender<i32>,
     ) -> std::io::Result<Arc<Self>> {
-        let command_log = command_log
-            .map(|p| {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p)
-                    .map(Mutex::new)
-            })
-            .transpose()?;
+        let command_log = command_log.map(open_command_log).transpose()?;
+        Ok(Self::with_command_log(
+            config,
+            node,
+            commands,
+            command_log,
+            fault,
+            exit,
+        ))
+    }
+
+    pub(crate) fn with_command_log(
+        config: EngineConfig,
+        node: mpsc::UnboundedSender<NodeCommand>,
+        commands: Commands,
+        command_log: Option<std::fs::File>,
+        fault: Option<Fault>,
+        exit: mpsc::UnboundedSender<i32>,
+    ) -> Arc<Self> {
+        let command_log = command_log.map(Mutex::new);
         let settings = crate::settings::SettingsStore::load(
             None,
             node::account_defs(&config).into_iter().map(|a| a.name),
@@ -443,8 +477,9 @@ impl Shared {
         for msg in settings.messages() {
             retained.keep(&msg);
         }
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             run_id: nautilus_core::UUID4::new().to_string(),
+            identity: OnceLock::new(),
             settings: Mutex::new(settings),
             accounts: node::account_defs(&config),
             config,
@@ -458,7 +493,7 @@ impl Shared {
             retained: Mutex::new(retained),
             busy: AtomicBool::new(false),
             clock: tickbrew_proto::host_clock_ns,
-        }))
+        })
     }
 
     /// Installs settings loaded before the node started, before binding the server.
@@ -469,6 +504,19 @@ impl Shared {
             retained.keep(&msg);
         }
         *current = settings;
+    }
+
+    /// Sets the `hello` identity fields once, before accepting connections.
+    pub(crate) fn set_identity(&self, outlives: bool, started_at: u64, config_digest: String) {
+        let _ = self.identity.set(HelloIdentity {
+            outlives,
+            started_at,
+            config_digest,
+        });
+    }
+
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run_id
     }
 
     /// Records a refusal of a command that never started. Does not overwrite a command that already started.
@@ -711,6 +759,11 @@ fn socket_parent(path: &Path) -> std::path::PathBuf {
 /// `AlreadyExists` when something appeared at the target concurrently, so nothing is ever replaced silently.
 /// A stale socket is removed first; anything else refuses.
 pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
+    bind_with_id(path).map(|(listener, _)| listener)
+}
+
+/// Like [`bind`], also returning the device and inode captured from the newly bound socket before it is linked.
+pub fn bind_with_id(path: &Path) -> std::io::Result<(UnixListener, SocketId)> {
     use std::os::unix::fs::DirBuilderExt;
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -730,22 +783,48 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     let result = (|| {
         let listener = UnixListener::bind(&tmp_socket)?;
         std::fs::set_permissions(&tmp_socket, std::fs::Permissions::from_mode(0o600))?;
+        let meta = std::fs::symlink_metadata(&tmp_socket)?;
+        let id = SocketId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
         std::fs::hard_link(&tmp_socket, path)?;
-        Ok(listener)
+        Ok((listener, id))
     })();
     let _ = std::fs::remove_file(&tmp_socket);
     let _ = std::fs::remove_dir(&tmp_dir);
     result
 }
 
-fn hello(config: &EngineConfig, run_id: &str) -> EngineMessage {
+/// Removes `path` only if it still refers to the same device and inode as `id`.
+pub fn remove_if_same(path: &Path, id: SocketId) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.dev() == id.dev
+        && meta.ino() == id.ino
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn hello(shared: &Shared) -> EngineMessage {
+    let (outlives, started_at, config_digest) = match shared.identity.get() {
+        Some(id) => (
+            id.outlives.then_some(true),
+            Some(id.started_at),
+            Some(id.config_digest.clone()),
+        ),
+        None => (None, None, None),
+    };
     EngineMessage::Hello {
         engine: "tickbrew-engine".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         nautilus: NAUTILUS_VERSION.into(),
-        run_id: run_id.to_owned(),
-        accounts: config.account_infos(),
-        instruments: config.instrument_infos(),
+        run_id: shared.run_id.clone(),
+        accounts: shared.config.account_infos(),
+        instruments: shared.config.instrument_infos(),
+        outlives,
+        started_at,
+        config_digest,
     }
 }
 
@@ -880,7 +959,7 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     }));
 
     // `hello` is queued at once, before waiting on the barrier.
-    if let Ok(line) = encode_engine(&hello(&shared.config, &shared.run_id)) {
+    if let Ok(line) = encode_engine(&hello(shared)) {
         let _ = tx.send(line);
     }
 
