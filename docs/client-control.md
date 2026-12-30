@@ -92,7 +92,7 @@ answered with `{"id":n,"ok":{...}}` or `{"id":n,"error":{"code":"...","message":
 | --- | --- | --- | --- |
 | `client:/` | the operations this agent may use now | no | none |
 | `client:/session` | server address, user, state of the link and the engine, selected account, path and save state of the workspace | yes | `select_account`, `retry` |
-| `client:/window` | focus, active tabs, active link group, theme | yes | `focus_view`, `select_link_group`, `set_theme`, `set_interval`, `set_order_filter`, `set_show_closed`, `dismiss_restart_notice`, `close_connect_form` |
+| `client:/window` | focus, active tabs, active link group, theme | yes | `focus_view`, `select_link_group`, `set_theme`, `set_interval`, `set_order_filter`, `set_show_closed`, `dismiss_restart_notice`, `close_symbol_search`, `close_connect_form` |
 | `workspaces:/<user>/<workspace>` | the document, as in its contract | yes | `apply`, as in its contract |
 | `workspaces:/<user>/<workspace>/views/<id>` | the entry of the view, as in its contract | yes | none |
 | `client:/views/<id>` | what the view shows, as data: bars, quotes, rows | yes | `set_range`, `follow_latest` (charts) |
@@ -104,28 +104,29 @@ Rights of each operation, all `w` unless said:
 | Operation | Modules |
 | --- | --- |
 | `apply` | `workspace`; and the kind of the view for `add_view`, `remove_view`, `set_view`, `set_live` and `bind` of a view; and the kind of every view of the group for `bind` of a group and `set_link_group` with `null` |
-| `focus_view`, `select_link_group`, `set_theme`, `dismiss_restart_notice` | `workspace` |
-| `set_interval`; `set_order_filter`; `set_show_closed` | `chart`; `orders`; `positions` |
+| `focus_view`, `select_link_group`, `set_theme`, `dismiss_restart_notice`, `close_symbol_search` | `workspace` |
+| `set_interval`; `set_order_filter`; `set_show_closed` | `chart` and `workspace`, because it changes the document; `orders`; `positions` |
 | `set_range`, `follow_latest` | `chart` |
-| `select_account` | `session` and `workspace`, because it binds the views again |
+| `select_account` | `session` and `workspace`: every view follows the account, as when a person selects it |
 | `close_connect_form` | `session` |
 | `retry` | `x` on `session`: it connects again to the same server with the token the client already has |
 | `open`, `cancel`, `dismiss` | `clx` |
 | `confirm` | `x` on `clx`, with `--control-clx` |
-| read of `client:/window` | `r` on `workspace` |
-| read of `client:/views/<id>`, and of the view in `workspaces:` | `r` on the kind of the view; the second, on `workspace` too |
-| read of `client:/screen/...` | `r` on `screen`, `workspace`, `session` and `clx`, whose state is always on the window, and on the kind of each view in an active tab; with the dialog of the panic close open, on `orders` and `positions` too |
+| read of `client:/`; `client:/session`; `client:/clx` | none; `r` on `session`; `r` on `clx` |
+| read of `workspaces:`, the document or one view, and of `client:/window` | `r` on `workspace`: the arrangement and the settings of every view belong to it |
+| read of `client:/views/<id>` | `r` on the kind of the view; a chart gives its bars and quotes, and its orders and positions are read in their own modules |
+| read of `client:/screen/...` | `r` on every module: a window can show any of them, in a chart, a notice or a dialog |
 
 - The rights of an `apply` are those of its operations in order, on a copy: a view added or linked by one counts for
   the next. One refusal refuses all, and nothing changes.
 - `set_window` is `unsupported` in this delivery. `set_privacy` is always `forbidden`: it belongs to the user.
-- `apply` on a workspace that is read-only or cannot be saved is `conflict`, and nothing changes. An accepted one is
+- A change of a workspace that is read-only or cannot be saved is `conflict`, and nothing changes. An accepted one is
   saved with the ordinary delay; `client:/session` says whether it was, and why not.
 - A path that does not exist and one without rights are the same `forbidden`.
 - The token of the Gateway is never read or written here. The server address is read with `r` on `session` (it is on the
-  status bar, and cannot carry a credential) and never written: an agent cannot send the token to another server.
-- `frame` is what the user sees, unmasked. It is `forbidden` while the connect form is open, and `unavailable` with the
-  window hidden. It has no limit of 1 MiB.
+  status bar), only once it is a valid address, which cannot carry a credential, and never written: an agent cannot send the token to another server.
+- `frame` and `tree` are what the user sees, unmasked. They are `forbidden` while the connect form is open, and
+  `unavailable` with the window hidden. They have no limit of 1 MiB.
 - **No raw input.** The channel takes no clicks, keys or coordinates: they would reach any button and go around the
   permissions. A gesture without a named operation is a gap of the module, and is corrected there.
 
@@ -141,6 +142,9 @@ Rights of each operation, all `w` unless said:
 - What a person opened, an agent can neither confirm nor cancel; the same between two agents. A person can cancel or
   confirm what an agent opened, and the dialog names the agent. A person who presses CLX always takes the place of an
   agent's confirmation.
+- The confirmation of an agent closes by itself after 30 s, and at once if the agent disconnects or loses the right.
+- An agent dismisses only the result of what it opened.
+- After an agent selects an account, the next CLX of a person asks for confirmation, whatever the settings of the account say.
 - `select_account`, `retry` and an `apply` that touches bindings are `conflict` while the panic close is not idle.
 - An unknown outcome is told as unknown, and nothing is sent again.
 
@@ -150,7 +154,8 @@ Rights of each operation, all `w` unless said:
   `eframe::App::logic`: it also runs with the window hidden, when `request_repaint` asks for it. The build measures this
   on Wayland with the window minimized, covered and in another workspace.
 - Window and agent change the state through one function, with the author (`user` or `agent:<name>`): the panic close
-  and the active tab, which go apart today, move there. The automatic save runs in `logic` too.
+  and the active tab, which go apart today, move there. The automatic save, the events of the Gateway and the
+  answers of the panic close are taken in `logic` too. Where a desktop does not run it, requests end as `unavailable`.
 - While the user drags or resizes a module, an `apply` or a `focus_view` is `conflict`: the drag of a person is never undone.
 - A request that the UI thread has not taken within 5 s is withdrawn and answered `unavailable`: it is never applied later.
 - A request that was taken and whose connection ended is applied once; its result is in the record.
@@ -159,11 +164,11 @@ Rights of each operation, all `w` unless said:
 
 `$XDG_STATE_HOME/tickbrew/control.jsonl` (default `~/.local/state`), with the same demands on owner, mode and links as
 the settings. Several clients add whole lines under a lock. Each line has time, client, agent, path, operation, rights
-used and result; there is one per connection, per refusal and per `exec`. It has no token, no body and no content.
+used and result. It has no token, no body and no content.
 
-`confirm` and `retry` write `dispatched` before they act, and are refused if that line cannot be written; the outcome is a
-second line. `dispatched` without outcome reads as unknown. Any other `exec` writes its line before it is applied, and is
-refused if it cannot. The panic close of the window never depends on the record.
+There is one line per connection and one per refusal. An `exec` has two: `dispatched`, written before it acts, and its
+outcome. It is refused if the first cannot be written; `dispatched` without outcome reads as unknown. The panic close of
+the window never depends on the record.
 
 ## Not in this feature
 

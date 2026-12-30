@@ -10,11 +10,11 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 - **S1 - Off by default.** § Turning it on: no socket without `--control`; private socket, same system user, visible mark.
 - **S2 - Permissions.** § Permissions. The maintainer: "Todos los módulos en TickBrew deben tener permiso de lectura, escritura, ejecución (Como en UNIX) agéntica dada por el usuario". Nothing granted by default; enforced before dispatch.
 - **S3 - Settings without a panel.** § Settings file and `tickbrew control`. The maintainer: "toda configuración y seguridad debe ir diseñada desde ahora, indepenientemente de que pueda ser manipulable cuando llegue el diseño de nuestro Panel de Control para el UX/UI".
-- **S4 - Named operations.** § Requests: what a user does in the window has an operation, the arrangement of modules included; no raw input; the Gateway address and token stay out.
+- **S4 - Named operations.** § Requests: what a user does in the window has an operation, the arrangement of modules included; no raw input; the token of the Gateway stays out, and its address is only read.
 - **S5 - Panic close.** § Panic close: `open` never sends; `confirm` needs `x`, `--control-clx` and the value of that attempt.
 - **S6 - Order and lost requests.** § Order and lost requests.
 - **S7 - Record.** § Record: author of each change, no secrets.
-- **S8 - Screen.** Frame and accessibility tree of a live window, with `r` on every visible module.
+- **S8 - Screen.** Frame and accessibility tree of a live window, with `r` on every module.
 
 ## Tasks
 
@@ -40,3 +40,4 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 - **L4 (2026-12-30), the design reviewed by Gemini Neon, twice** (security; what the present code allows): 16 findings, many in both. Taken: rights of every operation of an `apply` and of `session`; the account named in the panic close, its random value of one use, and nobody cancels what another opened; rights checked when the request is applied; an invalid settings file closes everything; `views/<id>` as in its contract, and what a view shows in `client:/views`; operations for focus, tabs, theme, interval, filters and range; `dispatched` before acting; drags and read-only workspaces.
   - Not taken: "a hidden window cannot answer". eframe 0.37 calls `App::logic` with the window hidden (`epi.rs:156-170`); C2a measures it on Wayland. Nor hiding the server address: the status bar always shows it (`ui/status_bar.rs`) and `parse_base` refuses credentials in it; the contradiction is solved the other way.
   - Defects of today, seen in passing: `Action::FocusView` does not activate the tab (`state.rs:1265`), corrected in C2b; edits are accepted when `save_blocked` is true, corrected in C2a.
+- **L5 (2026-12-30), recheck of the points of L4**: 4 solved; the rest taken by simpler rules, read by the orchestrator without another review. The screen needs `r` on every module, because a chart, a notice or a result can show any of them; the document of the workspace needs only `r` on `workspace`; every `exec` has two lines in the record; the confirmation of an agent closes by itself; after an agent selects an account, the next CLX of a person asks for confirmation. Waits for the approval of the maintainer.
