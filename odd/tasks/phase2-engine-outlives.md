@@ -23,9 +23,9 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 | V2 | S2-S4 | `serve`: engine in a session of its own, stopped in order; find, take back and watch an engine that is not its child | items 3, 4 | done, Sonnet (`258993c`, `2181da0`) |
 | V3 | S4 | `tickbrew engine-stop` | items 3, 4 | done, Sonnet (`9f077ce`, `909780e`) |
 | V3b | S8 | Gateway: read an order of the previous server by its command | item 3 | done, Gemini (`d79f01c`, `379ff1e`, `6c0b49d`) |
-| V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | written, Sonnet (`1a03459`); review in progress |
-| V5a | S6 | `tickbrew engine-config` and the examples | item 5 | written, Sonnet (`32b5c87`); corrections pending |
-| V5b | S7 | proofs of the whole with the real programs | none | in progress, Gemini |
+| V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | done, Sonnet (`1a03459`, `7bff0c6`) |
+| V5a | S6 | `tickbrew engine-config` and the examples | item 5 | done, Sonnet (`32b5c87`, `7bff0c6`) |
+| V5b | S7 | proofs of the whole with the real programs | none | done, Gemini (`ecdc885`, `d96910d`) |
 | V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | pending |
 
 ## Log
@@ -61,3 +61,9 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
   - The systemd example, run for real by the orchestrator with units of another name: server killed, back in 5 s with the same engine; engine killed, server untouched; both stopped in 112 ms with no process left. systemd tries again every 5 s a configuration that `engine-config` refuses, because its rule for status 2 does not cover `ExecStartPre`: documented there.
 - **L11 (2026-12-29), V4 written** (`1a03459`, Sonnet high, 30 min; Gemini's turn skipped, its window was spent). Suite: 1966 passed, 0 failed, Valkey 12 of 12.
   - Accepted limit: a server that freezes in the first 5 s after it is ready, before the next question of the guard, is told and not killed, because its last line did not say yet that its engine outlives it.
+- **L12 (2026-12-29), V4 reviewed, V5b written and reviewed** (`ecdc885`, Gemini; corrections `7bff0c6`, Sonnet, and `d96910d`, Gemini).
+  - V4, by Neon: 0 blockers, 1 major, 2 minors. The major: the guard could keep the handle of a server that had ended, and the one after it was then not killed. Rechecked: fixed. The 30 s notice counts now as the kill does, so a suspended machine adds no silence.
+  - The recheck found 2 minors, accepted as limits because no signal can reach another process: a server that ended while something else holds its socket without answering is still told as silent; and a new server that takes the same process number during one question is not killed if it freezes before the next one, 5 s later.
+  - V5b, by a Sonnet sub-agent: 0 blockers, 1 major (a proof that raced the clock), 5 minors. The corrections were read by the orchestrator, without another review.
+  - Limit of the proof of the panic close: it covers one that the engine had not begun when the server died.
+  - The container example, run for real by the orchestrator (all removed): the same engine after the server was killed and after it was frozen (killed at 60 s, a new one at 68 s), no zombies, and a stop in 100 ms with status 0.

@@ -92,3 +92,7 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-29,V3,delicate,unit,claude-sonnet,high,1268,13,214,pass,gemini-neon,1,2,4,9f077ce,the blocker was asked for by the prompt
 2026-12-29,V3,delicate,batch,claude-sonnet,high,408,,,pass,gemini-neon,0,0,1,909780e,one launch with V5a: 16 min and 239k tokens for both
 2026-12-29,V5a,bounded,unit,claude-sonnet,high,1033,,,pass,gemini-neon,0,2,2,32b5c87,same launch as the batch of V3
+2026-12-29,V4,delicate,unit,claude-sonnet,high,1445,30,234,pass,gemini-neon,0,1,2,1a03459,the turn of Gemini was skipped: its 5-hour window was spent
+2026-12-29,V4,delicate,batch,claude-sonnet,high,258,8,186,pass,gemini-neon,0,0,2,7bff0c6,includes the corrections of V3 and V5a
+2026-12-29,V5b,bounded,unit,gemini-neon,high,1182,19,,pass,claude-sonnet,0,1,5,ecdc885,
+2026-12-29,V5b,bounded,batch,gemini-neon,high,147,,,pass,orchestrator,0,0,0,d96910d,
