@@ -9266,6 +9266,70 @@ fn lock_is_free(settings_path: &Path) -> bool {
     )
 }
 
+/// Checks `/proc/locks` for a held `FLOCK` on `<settings_path>.lock` owned by `pid` without
+/// acquiring the lock itself (avoiding racing with the engine's single non-blocking `flock`).
+fn settings_lock_held_by(settings_path: &Path, pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut lock_name = settings_path.as_os_str().to_owned();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
+    let Ok(meta) = std::fs::metadata(&lock_path) else {
+        return false;
+    };
+    let dev = meta.dev();
+    let expected_maj = rustix::fs::major(dev);
+    let expected_min = rustix::fs::minor(dev);
+    let expected_ino = meta.ino();
+    let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
+        return false;
+    };
+    let pid_str = pid.to_string();
+    locks.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(_ordinal) = parts.next() else {
+            return false;
+        };
+        let Some(kind) = parts.next() else {
+            return false;
+        };
+        let Some(_mode) = parts.next() else {
+            return false;
+        };
+        let Some(_access) = parts.next() else {
+            return false;
+        };
+        let Some(holder_pid) = parts.next() else {
+            return false;
+        };
+        let Some(dev_ino) = parts.next() else {
+            return false;
+        };
+        if kind != "FLOCK" || holder_pid != pid_str {
+            return false;
+        }
+        let mut id_parts = dev_ino.split(':');
+        let (Some(maj_s), Some(min_s), Some(ino_s), None) = (
+            id_parts.next(),
+            id_parts.next(),
+            id_parts.next(),
+            id_parts.next(),
+        ) else {
+            return false;
+        };
+        let Ok(maj) = u32::from_str_radix(maj_s, 16) else {
+            return false;
+        };
+        let Ok(min) = u32::from_str_radix(min_s, 16) else {
+            return false;
+        };
+        let Ok(ino) = ino_s.parse::<u64>() else {
+            return false;
+        };
+        maj == expected_maj && min == expected_min && ino == expected_ino
+    })
+}
+
 #[test]
 fn outlives_v1_flag_without_exit_on_stdin_eof_is_usage_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -9545,9 +9609,10 @@ fn outlives_v1_stdin_eof_during_startup_exits_0_with_no_socket() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let pid = child.id();
         let mut engine = Engine { child, dir, socket };
         let deadline = Instant::now() + Duration::from_secs(15);
-        while lock_is_free(&settings) {
+        while !settings_lock_held_by(&settings, pid) {
             assert!(
                 Instant::now() < deadline,
                 "engine never acquired settings lock"
@@ -9684,7 +9749,7 @@ fn outlives_v1_sigterm_and_sigint_during_startup_and_replaced_socket() {
         let mut engine = Engine { child, dir, socket };
 
         let deadline = Instant::now() + Duration::from_secs(15);
-        while lock_is_free(&settings) {
+        while !settings_lock_held_by(&settings, pid) {
             assert!(
                 Instant::now() < deadline,
                 "engine never acquired settings lock ({signal:?})"
