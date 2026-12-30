@@ -65,6 +65,11 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum number of unanswered on-demand read queries allowed in flight on the engine link.
 pub const MAX_READ_QUERIES: usize = 64;
 
+/// Maximum number of queued on-demand read queries drained per reader-loop turn before reading
+/// the next engine line, so read queries cannot starve under continuous engine traffic without
+/// delaying engine lines either.
+const MAX_READ_QUERIES_PER_TURN: usize = 8;
+
 /// Lifecycle state of the Gateway's link to the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineLinkState {
@@ -754,6 +759,7 @@ fn spawn_pinger(tx: mpsc::UnboundedSender<String>, ping_interval: Duration) -> J
 struct PendingAnswer {
     command_id: String,
     expected_account: String,
+    expected_account_key: String,
     is_simulated: bool,
     from_read: bool,
     started_at: Option<u64>,
@@ -776,12 +782,14 @@ impl PendingAnswer {
     fn new(
         command_id: String,
         expected_account: String,
+        expected_account_key: String,
         is_simulated: bool,
         started_at: Option<u64>,
     ) -> Self {
         Self {
             command_id,
             expected_account,
+            expected_account_key,
             is_simulated,
             from_read: false,
             started_at,
@@ -801,12 +809,19 @@ impl PendingAnswer {
     fn new_read(
         command_id: String,
         expected_account: String,
+        expected_account_key: String,
         is_simulated: bool,
         started_at: Option<u64>,
     ) -> Self {
         Self {
             from_read: true,
-            ..Self::new(command_id, expected_account, is_simulated, started_at)
+            ..Self::new(
+                command_id,
+                expected_account,
+                expected_account_key,
+                is_simulated,
+                started_at,
+            )
         }
     }
 
@@ -815,6 +830,19 @@ impl PendingAnswer {
             let _ = tx.send(Ok(outcome.clone()));
         }
     }
+}
+
+fn is_other_account_live_msg(
+    pending: &PendingAnswer,
+    account: &str,
+    command_id: &str,
+    orders: &OrderBook,
+) -> bool {
+    !pending.answer_started
+        && account != pending.expected_account
+        && orders
+            .order_account(command_id)
+            .is_some_and(|owner| owner != pending.expected_account_key)
 }
 
 fn msg_account(msg: &EngineMessage) -> Option<&str> {
@@ -1062,22 +1090,41 @@ fn apply_engine_line(
     let decoded = serde_json::from_value::<EngineMessage>(value);
     if !replaying {
         let answer_key = decoded.as_ref().ok().and_then(|msg| match msg {
-            EngineMessage::NettingPlan { command_id, .. } => {
+            EngineMessage::NettingPlan {
+                command_id,
+                account,
+                ..
+            } => {
                 let k = command_id.to_ascii_lowercase();
-                outstanding.contains_key(&k).then_some((k, 1u8))
+                outstanding
+                    .get(&k)
+                    .filter(|p| !is_other_account_live_msg(p, account, command_id, orders))
+                    .map(|_| (k, 1u8))
             }
             EngineMessage::Conversion {
-                order_command_id, ..
+                order_command_id,
+                account,
+                ..
             } => {
                 let k = order_command_id.to_ascii_lowercase();
-                outstanding.contains_key(&k).then_some((k, 2u8))
+                outstanding
+                    .get(&k)
+                    .filter(|p| !is_other_account_live_msg(p, account, order_command_id, orders))
+                    .map(|_| (k, 2u8))
             }
             EngineMessage::OrderSnapshot { command_id, .. } => {
                 snapshot_target_key(outstanding, command_id).map(|k| (k, 3u8))
             }
-            EngineMessage::NettingStatus { command_id, .. } => {
+            EngineMessage::NettingStatus {
+                command_id,
+                account,
+                ..
+            } => {
                 let k = command_id.to_ascii_lowercase();
-                outstanding.contains_key(&k).then_some((k, 4u8))
+                outstanding
+                    .get(&k)
+                    .filter(|p| !is_other_account_live_msg(p, account, command_id, orders))
+                    .map(|_| (k, 4u8))
             }
             EngineMessage::CommandStatus { command_id, .. } => {
                 let k = command_id.to_ascii_lowercase();
@@ -1195,6 +1242,7 @@ fn apply_engine_line(
                     ..
                 } = msg
                 && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
+                && !is_other_account_live_msg(pending, account, command_id, orders)
             {
                 if pending.answer_started {
                     if account == &pending.expected_account {
@@ -1217,6 +1265,7 @@ fn apply_engine_line(
                     ..
                 } = msg
                 && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
+                && !is_other_account_live_msg(pending, account, command_id, orders)
             {
                 if pending.answer_started {
                     if account == &pending.expected_account {
@@ -1287,6 +1336,7 @@ fn apply_engine_line(
                     ..
                 } = msg
                 && let Some(pending) = outstanding.get_mut(&order_command_id.to_ascii_lowercase())
+                && !is_other_account_live_msg(pending, account, order_command_id, orders)
             {
                 if pending.answer_started {
                     if account == &pending.expected_account {
@@ -1328,14 +1378,12 @@ fn apply_engine_line(
                     return LineOutcome::QueryAnswered(answered_key);
                 }
                 let started_at = pending.started_at;
-                let skip_book_mutation = pending.from_read
-                    && pending.snapshots.is_empty()
-                    && matches!(
-                        state,
-                        tickbrew_proto::CommandState::Refused
-                            | tickbrew_proto::CommandState::NotReceived
-                            | tickbrew_proto::CommandState::InProgress
-                    );
+                let owned_by_other = pending.from_read
+                    && orders
+                        .order_account(&command_id)
+                        .is_some_and(|owner| owner != pending.expected_account_key);
+                let skip_book_mutation =
+                    pending.from_read && (pending.snapshots.is_empty() || owned_by_other);
                 if skip_book_mutation {
                     for (ev, close) in pending
                         .live_before
@@ -1386,6 +1434,15 @@ fn apply_engine_line(
             {
                 let answered_key = command_id.to_ascii_lowercase();
                 let consumes = outstanding.get(&answered_key).is_some_and(|pending| {
+                    if pending.from_read
+                        && (orders.order_account(command_id).is_some()
+                            || orders.has_sub_command_of_other_account(
+                                &pending.expected_account_key,
+                                command_id,
+                            ))
+                    {
+                        return false;
+                    }
                     code == ErrorCode::InvalidState
                         || (pending.from_read && code == ErrorCode::UnknownAccount)
                 });
@@ -1473,10 +1530,6 @@ fn handle_read_query(
         let _ = req.reply.send(Ok(ReadQueryOutcome::AlreadyInBook));
         return;
     }
-    if orders.is_known_other_account_or_non_order(&req.account_key, &req.command_id) {
-        let _ = req.reply.send(Ok(ReadQueryOutcome::NotAnOrder));
-        return;
-    }
     let key = req.command_id.to_ascii_lowercase();
     if let Some(pending) = outstanding.get_mut(&key) {
         if pending.expected_account == req.account_wire {
@@ -1511,6 +1564,7 @@ fn handle_read_query(
     let mut pending = PendingAnswer::new_read(
         req.command_id,
         req.account_wire,
+        req.account_key,
         req.is_simulated,
         started_at,
     );
@@ -1914,6 +1968,20 @@ async fn run_owner(
                     line = next_line(&mut reader, &mut line_buf, idle_deadline, &write_failed, &mut drain_until) => Some(line),
                 }
             } else {
+                for _ in 0..MAX_READ_QUERIES_PER_TURN {
+                    match read_query_rx.try_recv() {
+                        Ok(req) => handle_read_query(
+                            req,
+                            &tx,
+                            drain_until,
+                            &orders,
+                            started_at,
+                            &mut outstanding,
+                            &mut deferred_reads,
+                        ),
+                        Err(_) => break,
+                    }
+                }
                 tokio::select! {
                     biased;
                     () = wait_stop(&mut stop_rx) => {
@@ -2019,13 +2087,13 @@ async fn run_owner(
                         positions.finish_replay(is_sim);
                         external_orders.settle_replay(is_sim);
 
-                        let queries: Vec<(String, String, bool)> = orders
+                        let queries: Vec<(String, String, String, bool)> = orders
                             .unknown_commands()
                             .into_iter()
                             .filter_map(|(cmd_id, account_key)| {
                                 let acc = directory.by_key(&account_key)?;
                                 let sim = acc.is_simulated();
-                                Some((cmd_id, acc.wire_id, sim))
+                                Some((cmd_id, acc.wire_id, account_key, sim))
                             })
                             .collect();
 
@@ -2050,7 +2118,7 @@ async fn run_owner(
                                 asking = true;
                                 asking_deadline = Some(tokio::time::Instant::now() + QUERY_TIMEOUT);
                                 last_failure = None;
-                                for (cmd_id, wire_id, is_simulated) in queries {
+                                for (cmd_id, wire_id, account_key, is_simulated) in queries {
                                     if let Ok(encoded) =
                                         encode_gateway(&GatewayMessage::QueryCommand {
                                             command_id: cmd_id.clone(),
@@ -2063,6 +2131,7 @@ async fn run_owner(
                                             PendingAnswer::new(
                                                 cmd_id,
                                                 wire_id,
+                                                account_key,
                                                 is_simulated,
                                                 started_at,
                                             ),

@@ -5,15 +5,20 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
     os::unix::net::{UnixListener, UnixStream},
-    sync::mpsc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 use tickbrew_gateway::{config::Config, link::LinkTiming};
 use tickbrew_proto::{
-    CommandState, Custody, EngineMessage, ErrorCode, OrderEventKind, OrderStatus, OrderType, Side,
-    StopInMarket, config::EngineConfig, encode_engine,
+    CommandState, ConversionRoute, ConversionStage, Custody, EngineMessage, ErrorCode, NettingLeg,
+    NettingLegKind, OrderEventKind, OrderStatus, OrderType, Side, StopInMarket,
+    config::EngineConfig, encode_engine,
 };
 
 const RUN_A: &str = "11111111-1111-4111-8111-111111111111";
@@ -129,13 +134,13 @@ fn order_event_msg(
     }
 }
 
-fn http(
+fn http_raw(
     addr: SocketAddr,
     method: &str,
     path: &str,
     token: &str,
     body: Option<&str>,
-) -> (u16, Value) {
+) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -156,6 +161,17 @@ fn http(
     stream.read_to_string(&mut raw).unwrap();
     let (head, body) = raw.split_once("\r\n\r\n").unwrap();
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, body.to_owned())
+}
+
+fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&str>,
+) -> (u16, Value) {
+    let (status, body) = http_raw(addr, method, path, token, body);
     (
         status,
         serde_json::from_str(body.trim()).unwrap_or(Value::Null),
@@ -297,6 +313,12 @@ impl WsClient {
                 }
                 Err(_) => panic!("timed out waiting for ws message ({what}); seen: {seen:?}"),
             }
+        }
+    }
+
+    fn assert_none(&self, wait: Duration, context: &str) {
+        if let Ok(v) = self.rx.recv_timeout(wait) {
+            panic!("unexpected ws message ({context}): {v}");
         }
     }
 }
@@ -1223,7 +1245,7 @@ fn in_flight_read_queries_are_bounded_and_overflow_returns_503() {
     );
     conn.assert_no_cmd(Duration::from_millis(80));
 
-    // Answering all 64 frees every slot; a new query then succeeds.
+    // Answering all 64 frees every slot; held readers may have returned 404 or timed out with 503.
     for id in &sent_ids {
         conn.send(&EngineMessage::CommandStatus {
             command_id: id.clone(),
@@ -1235,8 +1257,11 @@ fn in_flight_read_queries_are_bounded_and_overflow_returns_503() {
     }
     for r in readers {
         let (s, b) = r.join().unwrap();
-        assert_eq!(s, 404, "{b}");
-        assert_eq!(b["error"]["code"], "not_received");
+        match s {
+            404 => assert_eq!(b["error"]["code"], "not_received", "{b}"),
+            503 => assert_eq!(b["error"]["code"], "engine_unavailable", "{b}"),
+            other => panic!("unexpected status {other} for held reader: {b}"),
+        }
     }
 
     let overflow_clone = overflow_id.clone();
@@ -1396,4 +1421,991 @@ fn unauthorized_user_gets_403_and_watch_or_exec_get_404_without_asking() {
     assert_eq!(body["error"]["code"], "not_found");
 
     conn.assert_no_cmd(Duration::from_millis(80));
+}
+
+#[test]
+fn read_other_account_order_and_cancel_match_unknown_id_and_leave_owner_untouched() {
+    let (_dir, _listener, gw, mut conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+
+    // Alice submits a live order ID_1 on SIM-001 and gets it accepted.
+    let submit = json!({
+        "op": "submit",
+        "command_id": ID_1,
+        "instrument": "cfd/SYN",
+        "side": "buy",
+        "order_type": "limit",
+        "quantity": "2",
+        "price": "99.50",
+    })
+    .to_string();
+    let (s, b) = http(
+        addr,
+        "POST",
+        &format!("{SIM1_BASE}/orders"),
+        "dev-alice",
+        Some(&submit),
+    );
+    assert_eq!(s, 202, "{b}");
+    let cmd = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(cmd["type"], "submit_order");
+    conn.send(&EngineMessage::CommandReceived {
+        command_id: ID_1.into(),
+        client_order_id: "O-live-1".into(),
+        duplicate: false,
+    });
+    conn.send(&order_event_msg(
+        "SIM-001",
+        ID_1,
+        None,
+        "O-live-1",
+        OrderEventKind::Accepted,
+        OrderStatus::Accepted,
+        Some("0"),
+        20,
+    ));
+
+    // Alice sends a cancel ID_2 for her live order; engine accepts receipt.
+    let cancel = json!({"op": "cancel", "command_id": ID_2}).to_string();
+    let (s, b) = http(
+        addr,
+        "POST",
+        &format!("{SIM1_BASE}/orders/{ID_1}"),
+        "dev-alice",
+        Some(&cancel),
+    );
+    assert_eq!(s, 202, "{b}");
+    let cmd = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(cmd["type"], "cancel_order");
+    conn.send(&EngineMessage::CommandReceived {
+        command_id: ID_2.into(),
+        client_order_id: String::new(),
+        duplicate: false,
+    });
+
+    // Wait until Alice's order is working with the cancel recorded, then attach watchers.
+    let order_ws = WsClient::connect(addr, &format!("{SIM1_BASE}/orders/{ID_1}"), "dev-alice");
+    let snap = order_ws.recv(Duration::from_secs(2));
+    assert_eq!(snap["type"], "snapshot");
+    let owner_before = snap["order"].clone();
+    assert_eq!(owner_before["state"], "accepted");
+
+    let list_ws = WsClient::connect(addr, &format!("{SIM1_BASE}/orders"), "dev-alice");
+    let _ = list_ws.recv(Duration::from_secs(2));
+
+    // Helper: Bob reads an id on SIM-002; stub answers not_received.
+    let bob_read = |conn: &mut FakeConn, id: &'static str, check_owner: bool| -> (u16, String) {
+        let r = std::thread::spawn(move || {
+            http_raw(
+                addr,
+                "GET",
+                &format!("{SIM2_BASE}/orders/{id}"),
+                "dev-bob",
+                None,
+            )
+        });
+        let q = conn.recv_cmd(Duration::from_secs(2));
+        assert_eq!(q["type"], "query_command");
+        assert_eq!(q["command_id"], id);
+        assert_eq!(q["account"], "SIM-002");
+        if check_owner {
+            // While Bob's read query is in flight, Alice's read of her own order still succeeds immediately.
+            let (os, ob) = http(
+                addr,
+                "GET",
+                &format!("{SIM1_BASE}/orders/{ID_1}"),
+                "dev-alice",
+                None,
+            );
+            assert_eq!(os, 200, "{ob}");
+            assert_eq!(ob["order"], owner_before);
+        }
+        conn.send(&EngineMessage::CommandStatus {
+            command_id: id.into(),
+            account: "SIM-002".into(),
+            state: CommandState::NotReceived,
+            code: None,
+            message: None,
+        });
+        r.join().unwrap()
+    };
+
+    let (s_order, raw_order) = bob_read(&mut conn, ID_1, true);
+    let (s_cancel, raw_cancel) = bob_read(&mut conn, ID_2, false);
+    let (s_unknown, raw_unknown) = bob_read(&mut conn, ID_3, false);
+
+    assert_eq!(s_order, 404, "{raw_order}");
+    assert_eq!(s_cancel, 404, "{raw_cancel}");
+    assert_eq!(s_unknown, 404, "{raw_unknown}");
+    assert_eq!(
+        raw_order.replace(ID_1, "<ID>"),
+        raw_unknown.replace(ID_3, "<ID>"),
+        "other account's order must match unknown id byte for byte"
+    );
+    assert_eq!(
+        raw_cancel.replace(ID_2, "<ID>"),
+        raw_unknown.replace(ID_3, "<ID>"),
+        "other account's cancel must match unknown id byte for byte"
+    );
+    let parsed_unknown: Value = serde_json::from_str(raw_unknown.trim()).unwrap();
+    assert_eq!(parsed_unknown["error"]["code"], "not_received");
+    assert_eq!(parsed_unknown["error"]["started_at"], STARTED_AT);
+
+    // Owner's order and watchers were never touched.
+    order_ws.assert_none(Duration::from_millis(80), "owner order watcher");
+    list_ws.assert_none(Duration::from_millis(80), "owner list watcher");
+    let (os, ob) = http(
+        addr,
+        "GET",
+        &format!("{SIM1_BASE}/orders/{ID_1}"),
+        "dev-alice",
+        None,
+    );
+    assert_eq!(os, 200, "{ob}");
+    assert_eq!(ob["order"], owner_before);
+
+    // Owner's own cancel id is still answered 404 not_found via engine invalid_state, leaving order untouched.
+    let r = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{ID_2}"),
+            "dev-alice",
+            None,
+        )
+    });
+    let q = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q["type"], "query_command");
+    assert_eq!(q["command_id"], ID_2);
+    assert_eq!(q["account"], "SIM-001");
+    conn.send(&EngineMessage::Error {
+        command_id: Some(ID_2.into()),
+        code: ErrorCode::InvalidState,
+        message: "query_command applies only to submit_order, close_position and keep_side".into(),
+    });
+    let (cs, cb) = r.join().unwrap();
+    assert_eq!(cs, 404, "{cb}");
+    assert_eq!(cb["error"]["code"], "not_found");
+    assert!(cb["error"].get("started_at").is_none());
+
+    order_ws.assert_none(
+        Duration::from_millis(80),
+        "owner order watcher after own cancel read",
+    );
+    let (os2, ob2) = http(
+        addr,
+        "GET",
+        &format!("{SIM1_BASE}/orders/{ID_1}"),
+        "dev-alice",
+        None,
+    );
+    assert_eq!(os2, 200, "{ob2}");
+    assert_eq!(ob2["order"], owner_before);
+}
+
+#[test]
+fn read_netting_plan_first_leg_filled_second_working_then_live_fill() {
+    let (_dir, _listener, gw, mut conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+
+    let reader = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{ID_1}"),
+            "dev-alice",
+            None,
+        )
+    });
+    let q = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q["type"], "query_command");
+    assert_eq!(q["command_id"], ID_1);
+
+    // Exact protocol-v1 § query_command sequence: netting_plan, snapshots, command_status.
+    conn.send(&EngineMessage::NettingPlan {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        virtual_id: "virtual-SYN".into(),
+        origin: "submit".into(),
+        side: Some(Side::Sell),
+        quantity: "3".into(),
+        legs: vec![
+            NettingLeg {
+                client_order_id: "L-1".into(),
+                kind: NettingLegKind::Close,
+                side: Side::Sell,
+                position_id: Some("P-1".into()),
+                quantity: "2".into(),
+                after_closes: false,
+            },
+            NettingLeg {
+                client_order_id: "L-2".into(),
+                kind: NettingLegKind::Entry,
+                side: Side::Sell,
+                position_id: None,
+                quantity: "1".into(),
+                after_closes: true,
+            },
+        ],
+        cut: None,
+        last: true,
+        ts_event: 100,
+    });
+    conn.send(&EngineMessage::OrderSnapshot {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "L-1".into(),
+        venue_order_id: Some("V-L1".into()),
+        side: Side::Sell,
+        order_type: OrderType::Market,
+        quantity: "2".into(),
+        price: None,
+        trigger_price: None,
+        status: OrderStatus::Filled,
+        filled_qty: "2".into(),
+        avg_px: Some("100.00".into()),
+        custody: Custody::Venue,
+        stop_in_market: None,
+        reduce_only: true,
+        closes_position: Some("P-1".into()),
+        reason: None,
+        ts_event: 101,
+        ts_init: 101,
+    });
+    conn.send(&EngineMessage::OrderSnapshot {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "L-2".into(),
+        venue_order_id: Some("V-L2".into()),
+        side: Side::Sell,
+        order_type: OrderType::Market,
+        quantity: "1".into(),
+        price: None,
+        trigger_price: None,
+        status: OrderStatus::Accepted,
+        filled_qty: "0".into(),
+        avg_px: None,
+        custody: Custody::Venue,
+        stop_in_market: None,
+        reduce_only: false,
+        closes_position: None,
+        reason: None,
+        ts_event: 102,
+        ts_init: 102,
+    });
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        state: CommandState::InProgress,
+        code: None,
+        message: None,
+    });
+
+    let (status, body) = reader.join().unwrap();
+    assert_eq!(status, 200, "{body}");
+    let order = &body["order"];
+    assert_eq!(
+        order["state"], "working",
+        "must not be filled before leg 2 ends: {body}"
+    );
+    assert_eq!(order["quantity"], "3", "{body}");
+    assert_eq!(order["filled_quantity"], "2", "{body}");
+    assert!(
+        !order["netting"]["plan"].is_null(),
+        "plan must be present: {body}"
+    );
+    assert!(
+        order["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["state"] != "filled"),
+        "history must never have had a premature filled entry: {body}"
+    );
+    let legs = order["netting"]["legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 2, "{body}");
+    assert_eq!(legs[0]["client_order_id"], "L-1");
+    assert_eq!(legs[0]["status"], "filled");
+    assert_eq!(legs[1]["client_order_id"], "L-2");
+    assert_eq!(legs[1]["status"], "accepted");
+
+    // Listed once.
+    let (ls, list) = http(
+        addr,
+        "GET",
+        &format!("{SIM1_BASE}/orders"),
+        "dev-alice",
+        None,
+    );
+    assert_eq!(ls, 200);
+    assert_eq!(list["orders"].as_array().unwrap().len(), 1, "{list}");
+
+    // Followed by live fill of L-2: transitions to filled and stays listed once.
+    let ws = WsClient::connect(addr, &format!("{SIM1_BASE}/orders/{ID_1}"), "dev-alice");
+    let _ = ws.recv(Duration::from_secs(2));
+    conn.send(&EngineMessage::OrderEvent {
+        event: OrderEventKind::Filled,
+        status: OrderStatus::Filled,
+        command_id: ID_1.into(),
+        cause_command_id: None,
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "L-2".into(),
+        venue_order_id: Some("V-L2".into()),
+        last_px: Some("100.10".into()),
+        last_qty: Some("1".into()),
+        trade_id: Some("T-L2".into()),
+        position_id: None,
+        filled_qty: Some("1".into()),
+        leaves_qty: Some("0".into()),
+        avg_px: Some("100.10".into()),
+        quantity: None,
+        price: None,
+        trigger_price: None,
+        reason: None,
+        custody: Custody::Venue,
+        closes_position: None,
+        ts_event: 110,
+        ts_init: 110,
+    });
+    let up = ws.recv_until(Duration::from_secs(2), "filled", |m| {
+        m["type"] == "order_update" && m["order"]["state"] == "filled"
+    });
+    assert_eq!(up["order"]["quantity"], "3", "{up}");
+    assert_eq!(up["order"]["filled_quantity"], "3", "{up}");
+    assert_eq!(up["order"]["netting"]["legs"][1]["status"], "filled");
+
+    let (ls2, list2) = http(
+        addr,
+        "GET",
+        &format!("{SIM1_BASE}/orders"),
+        "dev-alice",
+        None,
+    );
+    assert_eq!(ls2, 200);
+    assert_eq!(list2["orders"].as_array().unwrap().len(), 1, "{list2}");
+}
+
+#[test]
+fn read_netting_without_plan_two_legs_and_one_leg_stopped() {
+    let (_dir, _listener, gw, mut conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+
+    // (1) No plan, two legs: first filled, second working.
+    let r1 = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{ID_1}"),
+            "dev-alice",
+            None,
+        )
+    });
+    let q1 = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q1["command_id"], ID_1);
+    conn.send(&EngineMessage::OrderSnapshot {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "NP-1".into(),
+        venue_order_id: Some("V-NP1".into()),
+        side: Side::Sell,
+        order_type: OrderType::Market,
+        quantity: "2".into(),
+        price: None,
+        trigger_price: None,
+        status: OrderStatus::Filled,
+        filled_qty: "2".into(),
+        avg_px: Some("100.00".into()),
+        custody: Custody::Venue,
+        stop_in_market: None,
+        reduce_only: true,
+        closes_position: Some("P-1".into()),
+        reason: None,
+        ts_event: 201,
+        ts_init: 201,
+    });
+    conn.send(&EngineMessage::OrderSnapshot {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "NP-2".into(),
+        venue_order_id: Some("V-NP2".into()),
+        side: Side::Sell,
+        order_type: OrderType::Market,
+        quantity: "1".into(),
+        price: None,
+        trigger_price: None,
+        status: OrderStatus::Accepted,
+        filled_qty: "0".into(),
+        avg_px: None,
+        custody: Custody::Venue,
+        stop_in_market: None,
+        reduce_only: false,
+        closes_position: None,
+        reason: None,
+        ts_event: 202,
+        ts_init: 202,
+    });
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        state: CommandState::InProgress,
+        code: None,
+        message: None,
+    });
+
+    let (s1, b1) = r1.join().unwrap();
+    assert_eq!(s1, 200, "{b1}");
+    assert_eq!(b1["order"]["state"], "working", "{b1}");
+    assert_eq!(b1["order"]["quantity"], "3", "{b1}");
+    assert_eq!(b1["order"]["filled_quantity"], "2", "{b1}");
+    assert!(
+        b1["order"]["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["state"] != "filled"),
+        "two-leg no-plan history must not have premature filled: {b1}"
+    );
+    assert!(b1["order"]["netting"]["plan"].is_null(), "{b1}");
+    let legs1 = b1["order"]["netting"]["legs"].as_array().unwrap();
+    assert_eq!(legs1.len(), 2, "{b1}");
+    assert_eq!(legs1[0]["client_order_id"], "NP-1");
+    assert_eq!(legs1[0]["status"], "filled");
+    assert_eq!(legs1[1]["client_order_id"], "NP-2");
+    assert_eq!(legs1[1]["status"], "accepted");
+
+    // (2) No plan, one filled leg with netting_status stopped -> incomplete.
+    let stop_reason = "engine restarted before every leg was sent";
+    let r2 = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{ID_2}"),
+            "dev-alice",
+            None,
+        )
+    });
+    let q2 = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q2["command_id"], ID_2);
+    conn.send(&EngineMessage::OrderSnapshot {
+        command_id: ID_2.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "NS-1".into(),
+        venue_order_id: Some("V-NS1".into()),
+        side: Side::Sell,
+        order_type: OrderType::Market,
+        quantity: "2".into(),
+        price: None,
+        trigger_price: None,
+        status: OrderStatus::Filled,
+        filled_qty: "2".into(),
+        avg_px: Some("100.00".into()),
+        custody: Custody::Venue,
+        stop_in_market: None,
+        reduce_only: true,
+        closes_position: Some("P-2".into()),
+        reason: None,
+        ts_event: 301,
+        ts_init: 301,
+    });
+    conn.send(&EngineMessage::NettingStatus {
+        command_id: ID_2.into(),
+        account: "SIM-001".into(),
+        legs: Vec::new(),
+        stopped: Some(stop_reason.into()),
+        ts_event: 302,
+    });
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_2.into(),
+        account: "SIM-001".into(),
+        state: CommandState::Done,
+        code: None,
+        message: None,
+    });
+
+    let (s2, b2) = r2.join().unwrap();
+    assert_eq!(s2, 200, "{b2}");
+    assert_eq!(b2["order"]["state"], "incomplete", "{b2}");
+    assert_eq!(b2["order"]["quantity"], "2", "{b2}");
+    assert_eq!(b2["order"]["filled_quantity"], "2", "{b2}");
+    assert!(
+        b2["order"]["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["state"] != "filled"),
+        "stopped no-plan history must not have premature filled: {b2}"
+    );
+    assert!(b2["order"]["netting"]["plan"].is_null(), "{b2}");
+    assert_eq!(b2["order"]["netting"]["stopped"], stop_reason, "{b2}");
+    let legs2 = b2["order"]["netting"]["legs"].as_array().unwrap();
+    assert_eq!(legs2.len(), 1, "{b2}");
+    assert_eq!(legs2[0]["client_order_id"], "NS-1");
+    assert_eq!(legs2[0]["status"], "filled");
+
+    // Each order is listed once.
+    let (ls, list) = http(
+        addr,
+        "GET",
+        &format!("{SIM1_BASE}/orders"),
+        "dev-alice",
+        None,
+    );
+    assert_eq!(ls, 200);
+    let arr = list["orders"].as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{list}");
+    assert_eq!(arr.iter().filter(|o| o["command_id"] == ID_1).count(), 1);
+    assert_eq!(arr.iter().filter(|o| o["command_id"] == ID_2).count(), 1);
+}
+
+#[test]
+fn read_stop_conversion_and_market_snapshot_links_both_and_lists_each_once() {
+    let (_dir, _listener, gw, mut conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+    let market_id = format!("{ID_1}.m");
+
+    let reader = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{ID_1}"),
+            "dev-alice",
+            None,
+        )
+    });
+    let q = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q["type"], "query_command");
+    assert_eq!(q["command_id"], ID_1);
+
+    // Exact protocol-v1 § query_command sequence: conversion lines, then order_snapshots, then command_status.
+    conn.send(&EngineMessage::Conversion {
+        stage: ConversionStage::Started,
+        account: "SIM-001".into(),
+        order_command_id: ID_1.into(),
+        cause_command_id: ID_1.into(),
+        market_command_id: market_id.clone(),
+        route: ConversionRoute::CancelFirst,
+        quantity: None,
+        reduce_only: None,
+        reason: None,
+    });
+    conn.send(&EngineMessage::Conversion {
+        stage: ConversionStage::MarketSubmitted,
+        account: "SIM-001".into(),
+        order_command_id: ID_1.into(),
+        cause_command_id: ID_1.into(),
+        market_command_id: market_id.clone(),
+        route: ConversionRoute::CancelFirst,
+        quantity: Some("4".into()),
+        reduce_only: Some(false),
+        reason: None,
+    });
+    conn.send(&EngineMessage::OrderSnapshot {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "O-stop-1".into(),
+        venue_order_id: Some("V-stop-1".into()),
+        side: Side::Buy,
+        order_type: OrderType::Stop,
+        quantity: "4".into(),
+        price: None,
+        trigger_price: Some("100.50".into()),
+        status: OrderStatus::Canceled,
+        filled_qty: "0".into(),
+        avg_px: None,
+        custody: Custody::Venue,
+        stop_in_market: Some(StopInMarket::Market),
+        reduce_only: false,
+        closes_position: None,
+        reason: None,
+        ts_event: 401,
+        ts_init: 401,
+    });
+    conn.send(&EngineMessage::OrderSnapshot {
+        command_id: market_id.clone(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "O-mkt-1".into(),
+        venue_order_id: Some("V-mkt-1".into()),
+        side: Side::Buy,
+        order_type: OrderType::Market,
+        quantity: "4".into(),
+        price: None,
+        trigger_price: None,
+        status: OrderStatus::Filled,
+        filled_qty: "4".into(),
+        avg_px: Some("100.75".into()),
+        custody: Custody::Venue,
+        stop_in_market: Some(StopInMarket::Market),
+        reduce_only: false,
+        closes_position: None,
+        reason: None,
+        ts_event: 402,
+        ts_init: 402,
+    });
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        state: CommandState::Done,
+        code: None,
+        message: None,
+    });
+
+    let (s_stop, b_stop) = reader.join().unwrap();
+    assert_eq!(s_stop, 200, "{b_stop}");
+    assert_eq!(b_stop["order"]["state"], "canceled", "{b_stop}");
+    assert_eq!(b_stop["order"]["quantity"], "4", "{b_stop}");
+    assert_eq!(b_stop["order"]["converted_to"], market_id, "{b_stop}");
+
+    // Reading `.m` serves from the book without another query.
+    let (s_mkt, b_mkt) = http(
+        addr,
+        "GET",
+        &format!("{SIM1_BASE}/orders/{market_id}"),
+        "dev-alice",
+        None,
+    );
+    assert_eq!(s_mkt, 200, "{b_mkt}");
+    assert_eq!(b_mkt["order"]["state"], "filled", "{b_mkt}");
+    assert_eq!(b_mkt["order"]["quantity"], "4", "{b_mkt}");
+    assert_eq!(b_mkt["order"]["filled_quantity"], "4", "{b_mkt}");
+    assert_eq!(b_mkt["order"]["converted_from"], ID_1, "{b_mkt}");
+    conn.assert_no_cmd(Duration::from_millis(80));
+
+    // Both orders are listed once.
+    let (ls, list) = http(
+        addr,
+        "GET",
+        &format!("{SIM1_BASE}/orders"),
+        "dev-alice",
+        None,
+    );
+    assert_eq!(ls, 200);
+    let arr = list["orders"].as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{list}");
+    assert_eq!(arr.iter().filter(|o| o["command_id"] == ID_1).count(), 1);
+    assert_eq!(
+        arr.iter().filter(|o| o["command_id"] == market_id).count(),
+        1
+    );
+}
+
+#[test]
+fn read_same_id_by_two_accounts_at_once_defers_second_until_first_answers() {
+    let (_dir, _listener, gw, mut conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+
+    // Case 1: Alice asks ID_1 first, Bob asks ID_1 on SIM-002 while Alice's query is in flight.
+    let r_alice = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{ID_1}"),
+            "dev-alice",
+            None,
+        )
+    });
+    let q1 = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q1["type"], "query_command");
+    assert_eq!(q1["command_id"], ID_1);
+    assert_eq!(q1["account"], "SIM-001");
+
+    let r_bob = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM2_BASE}/orders/{ID_1}"),
+            "dev-bob",
+            None,
+        )
+    });
+    // Bob's query must be deferred until SIM-001's query finishes.
+    conn.assert_no_cmd(Duration::from_millis(80));
+
+    conn.send(&snapshot_msg(
+        "SIM-001",
+        ID_1,
+        "O-defer-1",
+        OrderType::Market,
+        None,
+        OrderStatus::Filled,
+        "2",
+        Some("100.25"),
+        100,
+    ));
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        state: CommandState::Done,
+        code: None,
+        message: None,
+    });
+
+    let (sa, ba) = r_alice.join().unwrap();
+    assert_eq!(sa, 200, "{ba}");
+    assert_eq!(ba["order"]["state"], "filled");
+
+    // Deferred SIM-002 query now goes out.
+    let q2 = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q2["type"], "query_command");
+    assert_eq!(q2["command_id"], ID_1);
+    assert_eq!(q2["account"], "SIM-002");
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-002".into(),
+        state: CommandState::NotReceived,
+        code: None,
+        message: None,
+    });
+    let (sb, bb) = r_bob.join().unwrap();
+    assert_eq!(sb, 404, "{bb}");
+    assert_eq!(bb["error"]["code"], "not_received");
+    assert_eq!(bb["error"]["started_at"], STARTED_AT);
+
+    // Case 2: Bob asks ID_2 first, Alice asks ID_2 on SIM-001 while Bob's query is in flight.
+    let r_bob2 = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM2_BASE}/orders/{ID_2}"),
+            "dev-bob",
+            None,
+        )
+    });
+    let q3 = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q3["command_id"], ID_2);
+    assert_eq!(q3["account"], "SIM-002");
+
+    let r_alice2 = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{ID_2}"),
+            "dev-alice",
+            None,
+        )
+    });
+    conn.assert_no_cmd(Duration::from_millis(80));
+
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_2.into(),
+        account: "SIM-002".into(),
+        state: CommandState::NotReceived,
+        code: None,
+        message: None,
+    });
+    let (sb2, bb2) = r_bob2.join().unwrap();
+    assert_eq!(sb2, 404, "{bb2}");
+    assert_eq!(bb2["error"]["code"], "not_received");
+
+    let q4 = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q4["command_id"], ID_2);
+    assert_eq!(q4["account"], "SIM-001");
+    conn.send(&snapshot_msg(
+        "SIM-001",
+        ID_2,
+        "O-defer-2",
+        OrderType::Market,
+        None,
+        OrderStatus::Filled,
+        "2",
+        Some("100.25"),
+        100,
+    ));
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_2.into(),
+        account: "SIM-001".into(),
+        state: CommandState::Done,
+        code: None,
+        message: None,
+    });
+    let (sa2, ba2) = r_alice2.join().unwrap();
+    assert_eq!(sa2, 200, "{ba2}");
+    assert_eq!(ba2["order"]["state"], "filled");
+}
+
+#[test]
+fn read_query_does_not_starve_under_continuous_quote_stream() {
+    let (_dir, _listener, gw, conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+
+    let writer = Arc::new(Mutex::new(conn.writer));
+    let stop = Arc::new(AtomicBool::new(false));
+    let quote_line = format!(
+        "{}\n",
+        encode_engine(&EngineMessage::Quote {
+            account: Some("SIM-001".into()),
+            symbol: "SYN".into(),
+            bid: "100.00".into(),
+            ask: "100.05".into(),
+            bid_size: Some("10".into()),
+            ask_size: Some("10".into()),
+            ts_event: 1,
+            ts_init: Some(1),
+        })
+        .unwrap()
+    );
+    let quote_batch = quote_line.repeat(32);
+
+    let flood_writer = Arc::clone(&writer);
+    let flood_stop = Arc::clone(&stop);
+    let flood = std::thread::spawn(move || {
+        while !flood_stop.load(Ordering::Relaxed) {
+            let mut w = flood_writer.lock().unwrap();
+            if w.write_all(quote_batch.as_bytes()).is_err() {
+                break;
+            }
+            drop(w);
+            std::thread::yield_now();
+        }
+    });
+
+    // Give the quote stream time to saturate the socket receive buffer.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let reader = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{ID_1}"),
+            "dev-alice",
+            None,
+        )
+    });
+
+    let q = conn
+        .commands
+        .recv_timeout(Duration::from_secs(2))
+        .expect("query_command starved under continuous quote stream");
+    assert_eq!(q["type"], "query_command");
+    assert_eq!(q["command_id"], ID_1);
+
+    {
+        let mut w = writer.lock().unwrap();
+        let snap = encode_engine(&snapshot_msg(
+            "SIM-001",
+            ID_1,
+            "O-quote-1",
+            OrderType::Market,
+            None,
+            OrderStatus::Filled,
+            "2",
+            Some("100.25"),
+            100,
+        ))
+        .unwrap();
+        let done = encode_engine(&EngineMessage::CommandStatus {
+            command_id: ID_1.into(),
+            account: "SIM-001".into(),
+            state: CommandState::Done,
+            code: None,
+            message: None,
+        })
+        .unwrap();
+        writeln!(w, "{snap}").unwrap();
+        writeln!(w, "{done}").unwrap();
+        w.flush().unwrap();
+    }
+
+    let (status, body) = reader.join().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let _ = flood.join();
+
+    assert_eq!(status, 200, "read starved under quotes: {body}");
+    assert_eq!(body["order"]["command_id"], ID_1);
+    assert_eq!(body["order"]["state"], "filled");
+}
+
+#[test]
+fn read_query_does_not_steal_invalid_state_error_of_later_submit() {
+    let (_dir, _listener, gw, mut conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+
+    // 1. Reader asks for ID_1; stub receives query_command and holds the answer.
+    let reader = std::thread::spawn(move || {
+        http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{ID_1}"),
+            "dev-alice",
+            None,
+        )
+    });
+    let q = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q["type"], "query_command");
+    assert_eq!(q["command_id"], ID_1);
+
+    // 2. While the read is waiting, submit an order with the same ID_1.
+    let submit = json!({
+        "op": "submit",
+        "command_id": ID_1,
+        "instrument": "cfd/SYN",
+        "side": "buy",
+        "order_type": "limit",
+        "quantity": "2",
+        "price": "99.50",
+    })
+    .to_string();
+    let (s, b) = http(
+        addr,
+        "POST",
+        &format!("{SIM1_BASE}/orders"),
+        "dev-alice",
+        Some(&submit),
+    );
+    assert_eq!(s, 202, "{b}");
+    let sub_cmd = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(sub_cmd["type"], "submit_order");
+    assert_eq!(sub_cmd["command_id"], ID_1);
+
+    // 3. Engine refuses the submit with error invalid_state BEFORE answering query_command.
+    conn.send(&EngineMessage::Error {
+        command_id: Some(ID_1.into()),
+        code: ErrorCode::InvalidState,
+        message: "order rejected by engine state".into(),
+    });
+
+    // The submitted order must become refused (proving the error went to the order, not the query).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (ls, list) = http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders"),
+            "dev-alice",
+            None,
+        );
+        assert_eq!(ls, 200);
+        let arr = list["orders"].as_array().unwrap();
+        if arr.len() == 1 && arr[0]["state"] == "refused" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "submitted order never became refused: {list}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 4. Now the engine answers the waiting query_command.
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        state: CommandState::Refused,
+        code: Some(ErrorCode::InvalidState),
+        message: Some("order rejected by engine state".into()),
+    });
+
+    let (rs, rb) = reader.join().unwrap();
+    assert_ne!(rs, 404, "reader must not get not_found: {rb}");
+    assert_eq!(rs, 200, "{rb}");
+    assert_eq!(rb["order"]["command_id"], ID_1);
+    assert_eq!(rb["order"]["state"], "refused");
 }

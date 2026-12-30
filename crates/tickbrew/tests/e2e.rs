@@ -5065,19 +5065,42 @@ fn restored_order_snapshot_is_owned_visible_and_cancelable_over_http() {
         order_url(ID_A),
         format!("{}/{}", orders_path("SIM-002"), ID_A),
     ] {
-        let expected = if path == order_url(ID_A) {
+        let is_sim1 = path == order_url(ID_A);
+        let expected_post = if is_sim1 {
             (403, Some("forbidden"))
         } else {
             (404, Some("not_found"))
         };
-        let (status, body) = server.get(&path, Some("dev-bob"));
-        assert_eq!((status, body["error"]["code"].as_str()), expected);
+        if is_sim1 {
+            let (status, body) = server.get(&path, Some("dev-bob"));
+            assert_eq!((status, body["error"]["code"].as_str()), expected_post);
+        } else {
+            let (status, body) = std::thread::scope(|scope| {
+                let request = scope.spawn(|| server.get(&path, Some("dev-bob")));
+                let query = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(query["type"], "query_command");
+                assert_eq!(query["command_id"], ID_A);
+                assert_eq!(query["account"], "SIM-002");
+                stub.send(&EngineMessage::CommandStatus {
+                    command_id: ID_A.into(),
+                    account: "SIM-002".into(),
+                    state: CommandState::NotReceived,
+                    code: None,
+                    message: None,
+                });
+                request.join().unwrap()
+            });
+            assert_eq!(
+                (status, body["error"]["code"].as_str()),
+                (404, Some("not_received"))
+            );
+        }
         for body in [
             json!({"op":"cancel","command_id":ID_C}),
             json!({"op":"modify","command_id":ID_B,"price":"99.50"}),
         ] {
             let (status, reply) = server.post(&path, "dev-bob", &body);
-            assert_eq!((status, reply["error"]["code"].as_str()), expected);
+            assert_eq!((status, reply["error"]["code"].as_str()), expected_post);
         }
     }
     assert!(stub.commands.try_recv().is_err());

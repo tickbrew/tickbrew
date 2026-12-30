@@ -1424,22 +1424,21 @@ impl OrderBook {
         (inner.orders[idx].account == account).then(|| inner.orders[idx].clone())
     }
 
-    /// Whether `command_id` is already known on this server as belonging to another account or as
-    /// a non-order command (cancel, modify, CLX, settings, external cancel).
-    pub(crate) fn is_known_other_account_or_non_order(
-        &self,
-        account: &str,
-        command_id: &str,
-    ) -> bool {
+    /// Account key owning `command_id` if an order with that command id is in the book.
+    pub(crate) fn order_account(&self, command_id: &str) -> Option<String> {
         let inner = self.lock();
-        let id = key(command_id);
-        if let Some(&idx) = inner.by_command.get(&id) {
-            return inner.orders[idx].account != account;
-        }
-        inner.by_sub_command.contains_key(&id)
-            || inner.clx_ids.contains(&id)
-            || inner.settings_ids.contains(&id)
-            || inner.external_cancel_ids.contains_key(&id)
+        let idx = *inner.by_command.get(&key(command_id))?;
+        Some(inner.orders[idx].account.clone())
+    }
+
+    /// Whether `command_id` is recorded as a cancel or modify sub-command on an order belonging
+    /// to an account other than `account`.
+    pub(crate) fn has_sub_command_of_other_account(&self, account: &str, command_id: &str) -> bool {
+        let inner = self.lock();
+        inner
+            .by_sub_command
+            .get(&key(command_id))
+            .is_some_and(|&(idx, _)| inner.orders[idx].account != account)
     }
 
     /// Subscribes to one order and snapshots it under the same lock as its updates.

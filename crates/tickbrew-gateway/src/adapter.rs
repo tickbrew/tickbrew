@@ -951,11 +951,7 @@ impl Module for Adapter {
                 if let Some(order) = self.orders.order_of_account(&account.key, &order_id) {
                     return Ok(json!({"order": order}));
                 }
-                if !tickbrew_proto::is_order_command_id(&order_id)
-                    || self
-                        .orders
-                        .is_known_other_account_or_non_order(&account.key, &order_id)
-                {
+                if !tickbrew_proto::is_order_command_id(&order_id) {
                     return Err(ApiError::not_found(format!("unknown order {order_id}")));
                 }
                 match self
