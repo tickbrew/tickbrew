@@ -78,6 +78,8 @@ struct Timings {
     /// The waits before a start and the window in which ends count, as the engine's.
     waits: &'static [Duration],
     window: Duration,
+    /// How often the health is asked after a start of its own until the first `ready` line of that server.
+    ask_first: Duration,
     /// How often the health is asked, from the start of a question, and the limit of the whole question.
     ask_every: Duration,
     ask_limit: Duration,
@@ -93,6 +95,7 @@ struct Timings {
 const TIMINGS: Timings = Timings {
     waits: DEFAULT_POLICY.waits,
     window: DEFAULT_POLICY.window,
+    ask_first: Duration::from_millis(500),
     ask_every: Duration::from_secs(5),
     ask_limit: HEALTH_QUERY_TIMEOUT,
     silence: Duration::from_secs(30),
@@ -192,8 +195,8 @@ enum Target {
 enum Phase {
     /// A question before a start is in course.
     Asking,
-    /// Our own server is alive.
-    Running { pid: u32 },
+    /// Our own server is alive; `ready` once its first `ready` health line has been read.
+    Running { pid: u32, ready: bool },
     /// The wait before the next question and start.
     Waiting { until: Instant },
     /// Somebody else's server, or one of a guard that died, holds the health socket.
@@ -312,12 +315,12 @@ impl Decision {
         if !self.quiet {
             out.push(Action::Tell(format!("started the server (process {pid})")));
         }
-        self.phase = Phase::Running { pid };
+        self.phase = Phase::Running { pid, ready: false };
         self.heard();
         self.line = None;
         self.silent_to = Some(now);
         self.opened = false;
-        self.next_ask = Some(now + self.timings.ask_every);
+        self.next_ask = Some(now + self.timings.ask_first);
     }
 
     fn ask(&mut self, now: Instant, out: &mut Vec<Action>) {
@@ -349,12 +352,28 @@ impl Decision {
             state,
             outlives,
         });
+        if let Phase::Running { pid: own, ready } = &mut self.phase
+            && *own == pid
+            && state == HealthState::Ready
+        {
+            *ready = true;
+        }
         // Only a server that is ready and says nothing of it has no engine that goes on: one that starts has
         // not said yet, and one that stops may still leave it.
         if outlives {
             self.engine_left = true;
         } else if state == HealthState::Ready {
             self.engine_left = false;
+        }
+    }
+
+    /// How long after the start of a question before the next one.
+    fn ask_interval(&self, answer: Answer) -> Duration {
+        match self.phase {
+            Phase::Running { ready: false, .. } if answer != Answer::Unanswered => {
+                self.timings.ask_first
+            }
+            _ => self.timings.ask_every,
         }
     }
 
@@ -375,7 +394,7 @@ impl Decision {
             return None;
         }
         match self.phase {
-            Phase::Running { pid } if line.pid == pid => Some(Target::Child),
+            Phase::Running { pid, .. } if line.pid == pid => Some(Target::Child),
             Phase::Watching { .. } if self.held == Some(line.pid) => Some(Target::Held),
             _ => None,
         }
@@ -402,7 +421,7 @@ impl Decision {
     /// The server that is being asked, for a message.
     fn who(&self) -> String {
         match self.phase {
-            Phase::Running { pid } | Phase::Watching { pid: Some(pid) } => {
+            Phase::Running { pid, .. } | Phase::Watching { pid: Some(pid) } => {
                 format!("the server (process {pid})")
             }
             _ => format!("the server on {}", self.socket.display()),
@@ -411,7 +430,6 @@ impl Decision {
 
     fn answered(&mut self, answer: Answer, now: Instant, out: &mut Vec<Action>) {
         let asked = self.asked_at.take().unwrap_or(now);
-        self.next_ask = Some(asked + self.timings.ask_every);
         match (self.phase, answer) {
             (Phase::Asking, Answer::Nobody) => {
                 self.next_ask = None;
@@ -445,6 +463,7 @@ impl Decision {
                     }
                 };
                 self.phase = Phase::Watching { pid };
+                self.next_ask = Some(asked + self.timings.ask_every);
             }
             (
                 Phase::Running { .. } | Phase::Watching { .. },
@@ -464,7 +483,7 @@ impl Decision {
                 }
                 self.heard();
                 self.opened = true;
-                if ready && let Phase::Running { pid } = self.phase {
+                if ready && let Phase::Running { pid, .. } = self.phase {
                     if self.quiet {
                         out.push(Action::Tell(format!("the server is ready (process {pid})")));
                     }
@@ -472,6 +491,7 @@ impl Decision {
                     self.quiet = false;
                     self.last_end = None;
                 }
+                self.next_ask = Some(asked + self.ask_interval(answer));
             }
             (Phase::Watching { .. }, Answer::Nobody) if self.killed => {
                 // One that this guard killed is one more end.
@@ -533,6 +553,7 @@ impl Decision {
                     self.kill_tried = true;
                     out.push(Action::Kill(target));
                 }
+                self.next_ask = Some(asked + self.ask_interval(answer));
             }
             (Phase::Waiting { .. } | Phase::Stopping { .. }, _) => self.next_ask = None,
         }
@@ -650,7 +671,7 @@ impl Decision {
 
     fn stop(&mut self, now: Instant, out: &mut Vec<Action>) {
         match self.phase {
-            Phase::Running { pid } => {
+            Phase::Running { pid, .. } => {
                 self.forget(out);
                 self.phase = Phase::Stopping {
                     pid,
@@ -1088,6 +1109,10 @@ mod tests {
         Duration::from_secs(n)
     }
 
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
     /// A decision driven with a clock of the test's own.
     struct Run {
         decision: Decision,
@@ -1178,7 +1203,7 @@ mod tests {
         assert_eq!(told(&started), ["started the server (process 7)"]);
         assert_eq!(does(&started), []);
         assert_eq!(run.tick(), [Action::Ask]);
-        assert_eq!(run.at(), secs(5));
+        assert_eq!(run.at(), ms(500));
     }
 
     #[test]
@@ -1346,12 +1371,12 @@ mod tests {
         run.begin();
         run.started(7);
         assert!(keep_asking(&mut run, UP, secs(60)).is_empty());
-        // Frozen: the question at 65 s is the first one without an answer.
+        // Frozen: the question at 60.5 s is the first one without an answer.
         let lines = keep_asking(&mut run, Answer::Silent, secs(120));
         assert_eq!(
             lines,
             [(
-                95,
+                90,
                 "the server (process 7) has not answered for 30s; it is not killed".into()
             )]
         );
@@ -1400,8 +1425,8 @@ mod tests {
         let mut run = Run::new();
         run.begin();
         run.started(7);
-        assert!(keep_asking(&mut run, Answer::Nobody, secs(25)).is_empty());
-        // The server opens its socket at 26 s: the poll at 30 s is the first to find it.
+        assert!(keep_asking(&mut run, Answer::Nobody, ms(29_500)).is_empty());
+        // The server opens its socket before 30 s: the poll at 30 s is the first to find it.
         assert_eq!(run.tick(), [Action::Ask]);
         assert_eq!(run.at(), secs(30));
         assert_eq!(told(&run.on(Event::Answer(UP))), Vec::<String>::new());
@@ -1579,14 +1604,127 @@ mod tests {
     }
 
     #[test]
+    fn after_a_start_it_asks_every_500_ms_until_ready_and_every_5_s_after() {
+        let mut run = Run::new();
+        run.begin();
+        run.started(7);
+        assert_eq!(run.asked(Answer::Nobody), []);
+        assert_eq!(run.at(), ms(500));
+        assert_eq!(run.asked(Answer::Nobody), []);
+        assert_eq!(run.at(), ms(1000));
+        let starting = line(7, HealthState::Starting, false);
+        assert_eq!(run.asked(starting), []);
+        assert_eq!(run.at(), ms(1500));
+        assert_eq!(run.asked(starting), []);
+        assert_eq!(run.at(), ms(2000));
+        // A `ready` line naming another process does not end the 500 ms interval for this server.
+        assert_eq!(run.asked(line(8, HealthState::Ready, true)), []);
+        assert_eq!(run.at(), ms(2500));
+        assert_eq!(run.asked(OUTLIVES), []);
+        assert_eq!(run.at(), ms(3000));
+        // After the first `ready` line of this server, every 5 s, even if a later line says `stopping`.
+        assert_eq!(run.asked(OUTLIVES), []);
+        assert_eq!(run.at(), ms(8000));
+        assert_eq!(run.asked(line(7, HealthState::Stopping, false)), []);
+        assert_eq!(run.at(), ms(13000));
+        assert_eq!(run.tick(), [Action::Ask]);
+        assert_eq!(run.at(), ms(18000));
+    }
+
+    #[test]
+    fn a_server_that_answered_ready_with_engine_outlives_at_500_ms_and_freezes_is_told_and_killed()
+    {
+        let mut run = Run::new();
+        run.begin();
+        run.started(7);
+        assert_eq!(run.asked(OUTLIVES), []);
+        assert_eq!(run.at(), ms(500));
+        let mut told_at = Vec::new();
+        let mut killed_at = Vec::new();
+        for _ in 0..12 {
+            let actions = run.unanswered();
+            for line in told(&actions) {
+                told_at.push((run.at(), line));
+            }
+            if does(&actions) == [Action::Kill(Target::Child)] {
+                killed_at.push(run.at());
+            }
+        }
+        assert_eq!(
+            told_at,
+            [(
+                ms(35_500),
+                "the server (process 7) has not answered for 30s; it is killed after 60s without an answer"
+                    .into()
+            )]
+        );
+        assert_eq!(killed_at, [ms(65_500)]);
+    }
+
+    #[test]
+    fn a_server_that_never_opens_its_socket_is_asked_every_500_ms_told_once_at_30_s_and_not_killed()
+    {
+        let mut run = Run::new();
+        run.begin();
+        run.started(7);
+        let mut told_at = Vec::new();
+        for step in 1..=180_u64 {
+            assert_eq!(run.tick(), [Action::Ask]);
+            assert_eq!(run.at(), ms(step * 500));
+            let actions = run.on(Event::Answer(Answer::Nobody));
+            assert_eq!(does(&actions), [], "no kill at {:?}", run.at());
+            for line in told(&actions) {
+                told_at.push((run.at(), line));
+            }
+        }
+        assert_eq!(
+            told_at,
+            [(
+                secs(30),
+                "the server (process 7) has not opened its health socket after 30s; it is not killed"
+                    .into()
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unanswered_question_before_ready_is_followed_at_ask_every_not_ask_first() {
+        let mut run = Run::new();
+        run.begin();
+        run.started(7);
+        assert_eq!(run.tick(), [Action::Ask]);
+        let asked = run.now;
+        assert_eq!(run.at(), ms(500));
+        // Even if the outcome arrived early, the next ask is `asked + ask_every`, not `asked + ask_first`.
+        run.now += ms(100);
+        assert_eq!(run.on(Event::Answer(Answer::Unanswered)), []);
+        assert_eq!(run.decision.deadline(), Some(asked + TIMINGS.ask_every));
+        assert_eq!(run.tick(), [Action::Ask]);
+        assert_eq!(run.at(), ms(5500));
+        // Still before `ready`: a `starting` line returns to `ask_first`, and a full timeout follows at `ask_every`.
+        assert_eq!(
+            run.on(Event::Answer(line(7, HealthState::Starting, false))),
+            []
+        );
+        assert_eq!(run.tick(), [Action::Ask]);
+        assert_eq!(run.at(), ms(6000));
+        let asked = run.now;
+        run.now += TIMINGS.ask_limit;
+        assert_eq!(run.on(Event::Answer(Answer::Unanswered)), []);
+        assert_eq!(run.decision.deadline(), Some(asked + TIMINGS.ask_every));
+        assert_eq!(run.tick(), [Action::Ask]);
+        assert_eq!(run.at(), ms(11000));
+    }
+
+    #[test]
     fn a_server_whose_engine_outlives_it_is_killed_at_60_seconds_of_silence_once() {
         let mut run = Run::running(OUTLIVES);
         let before = run.frozen(11);
         assert_eq!(does(&before), [], "not before: {before:?}");
         let at_60 = run.unanswered();
         assert_eq!(does(&at_60), [Action::Kill(Target::Child)]);
-        // The first question without an answer was asked at 10 s.
-        assert_eq!(run.at(), secs(70));
+        // The first question without an answer was asked at 5.5 s.
+        assert_eq!(run.at(), ms(65_500));
         assert_eq!(told(&run.on(Event::Killed(Delivery::Sent))), [KILLED]);
         let after = run.frozen(40);
         assert_eq!(after, [], "once for each silence");
@@ -1977,6 +2115,7 @@ mod tests {
     const SHORT: Timings = Timings {
         waits: &[Duration::from_millis(20), Duration::from_millis(40)],
         window: Duration::from_secs(60),
+        ask_first: Duration::from_millis(20),
         ask_every: Duration::from_millis(40),
         ask_limit: Duration::from_millis(40),
         silence: Duration::from_millis(200),
@@ -2432,6 +2571,7 @@ mod tests {
         const FROZEN: Timings = Timings {
             waits: &[Duration::from_millis(20), Duration::from_millis(40)],
             window: Duration::from_secs(60),
+            ask_first: Duration::from_millis(50),
             ask_every: Duration::from_millis(200),
             ask_limit: Duration::from_millis(200),
             silence: Duration::from_millis(600),
@@ -2749,6 +2889,76 @@ mod tests {
             );
             let second = &mut second.expect("it was started").0;
             assert!(second.try_wait().unwrap().is_none(), "{lines:?}");
+        }
+
+        #[test]
+        fn the_loop_kills_and_replaces_a_server_frozen_right_after_its_first_line() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("health.sock");
+            let mark = dir.path().join("answered");
+            let timings = Timings {
+                ask_first: Duration::from_millis(50),
+                ask_every: Duration::from_secs(2),
+                ask_limit: Duration::from_millis(500),
+                silence: Duration::from_millis(500),
+                kill: Duration::from_secs(1),
+                ..FROZEN
+            };
+            let starts = AtomicUsize::new(0);
+            let mut freezer = None;
+            let mut pid = 0;
+            let (code, lines) = looped_with(
+                timings,
+                &socket,
+                || match starts.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        let mut command = helper(&socket, None);
+                        command.env(HELPER_MARK, &mark);
+                        Ok(command)
+                    }
+                    _ => shell("exit 0"),
+                },
+                |line, stop| {
+                    if let Some(rest) = line.strip_prefix("started the server (process ")
+                        && freezer.is_none()
+                    {
+                        pid = rest.trim_end_matches(')').parse().unwrap();
+                        let process = Pid::from_raw(pid).unwrap();
+                        let mark = mark.clone();
+                        let started = Instant::now();
+                        freezer = Some(std::thread::spawn(move || {
+                            // Only the guard connects to it: freeze right after its first line.
+                            wait_for_file(&mark, secs(10));
+                            let seen = started.elapsed();
+                            kill_process(process, Signal::STOP).unwrap();
+                            seen
+                        }));
+                    } else if line.contains("it is not killed") {
+                        let _ = kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL);
+                        stop.try_send(()).unwrap();
+                    }
+                },
+            );
+            let seen = freezer.expect("it started").join().unwrap();
+            assert!(
+                seen < timings.ask_every,
+                "first line read after {seen:?}, expected before ask_every {:?}",
+                timings.ask_every
+            );
+            assert_eq!(code, 0, "{lines:?}");
+            assert!(
+                lines.contains(&format!(
+                    "killed the server (process {pid}) after 1s without an answer; its engine goes on"
+                )),
+                "{lines:?}"
+            );
+            assert!(
+                lines.contains(
+                    &"the server ended by signal 9; starting it again in 20ms".to_owned()
+                ),
+                "{lines:?}"
+            );
+            assert_eq!(starts.load(Ordering::SeqCst), 2);
         }
 
         #[test]

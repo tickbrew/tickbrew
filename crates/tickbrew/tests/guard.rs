@@ -34,8 +34,8 @@ const ACCOUNT: &str = "adapter:/sim/TickBrew/sim/SIM-001";
 /// Longest wait for a server to be started and be ready.
 const STARTUP: Duration = Duration::from_secs(90);
 
-/// The guard asks every 5 s: after this, one of its questions has found a server that was already ready.
-const SEEN_READY: Duration = Duration::from_secs(7);
+/// After a start of its own the guard asks every 500 ms until `ready`: after this, it has seen it.
+const SEEN_READY: Duration = Duration::from_millis(1500);
 
 /// Every process whose command line names `dir`: the guard, its server and the engine all do.
 fn processes_of(dir: &Path) -> Vec<u32> {
