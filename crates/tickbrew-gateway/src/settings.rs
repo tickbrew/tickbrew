@@ -79,7 +79,7 @@ impl SettingsBook {
         };
         // With the longest `expires_at` there is: what cannot be written is refused before the id is reserved.
         encode(u64::MAX)?;
-        if !orders.reserve_settings(id) {
+        if !orders.reserve_settings(id, &account.key) {
             return Err(ApiError::conflict(
                 "command_id is already in use for another command",
             ));

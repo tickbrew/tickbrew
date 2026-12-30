@@ -16,9 +16,9 @@ use std::{
 use serde_json::{Value, json};
 use tickbrew_gateway::{config::Config, link::LinkTiming};
 use tickbrew_proto::{
-    CommandState, ConversionRoute, ConversionStage, Custody, EngineMessage, ErrorCode, NettingLeg,
-    NettingLegKind, OrderEventKind, OrderStatus, OrderType, Side, StopInMarket,
-    config::EngineConfig, encode_engine,
+    CommandState, ConversionRoute, ConversionStage, Custody, EngineMessage, ErrorCode,
+    ExternalOrderState, NettingLeg, NettingLegKind, OrderEventKind, OrderStatus, OrderType, Owner,
+    Side, StopInMarket, config::EngineConfig, encode_engine,
 };
 
 const RUN_A: &str = "11111111-1111-4111-8111-111111111111";
@@ -1564,29 +1564,19 @@ fn read_other_account_order_and_cancel_match_unknown_id_and_leave_owner_untouche
     assert_eq!(os, 200, "{ob}");
     assert_eq!(ob["order"], owner_before);
 
-    // Owner's own cancel id is still answered 404 not_found via engine invalid_state, leaving order untouched.
-    let r = std::thread::spawn(move || {
-        http(
-            addr,
-            "GET",
-            &format!("{SIM1_BASE}/orders/{ID_2}"),
-            "dev-alice",
-            None,
-        )
-    });
-    let q = conn.recv_cmd(Duration::from_secs(2));
-    assert_eq!(q["type"], "query_command");
-    assert_eq!(q["command_id"], ID_2);
-    assert_eq!(q["account"], "SIM-001");
-    conn.send(&EngineMessage::Error {
-        command_id: Some(ID_2.into()),
-        code: ErrorCode::InvalidState,
-        message: "query_command applies only to submit_order, close_position and keep_side".into(),
-    });
-    let (cs, cb) = r.join().unwrap();
+    // Owner's own cancel id is known by this server as a non-order command of this account:
+    // 404 not_found without asking the engine, leaving order untouched.
+    let (cs, cb) = http(
+        addr,
+        "GET",
+        &format!("{SIM1_BASE}/orders/{ID_2}"),
+        "dev-alice",
+        None,
+    );
     assert_eq!(cs, 404, "{cb}");
     assert_eq!(cb["error"]["code"], "not_found");
     assert!(cb["error"].get("started_at").is_none());
+    conn.assert_no_cmd(Duration::from_millis(80));
 
     order_ws.assert_none(
         Duration::from_millis(80),
@@ -2408,4 +2398,426 @@ fn read_query_does_not_steal_invalid_state_error_of_later_submit() {
     assert_eq!(rs, 200, "{rb}");
     assert_eq!(rb["order"]["command_id"], ID_1);
     assert_eq!(rb["order"]["state"], "refused");
+}
+
+#[test]
+fn bob_read_does_not_steal_invalid_state_of_alice_non_order_commands() {
+    let (_dir, _listener, gw, mut conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+
+    // Announce a working external order on SIM-001 so Alice can cancel it.
+    conn.send(&EngineMessage::ExternalOrder {
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        order_id: "E1".into(),
+        venue_order_id: Some("V-E1".into()),
+        owner: Owner::External,
+        side: Side::Buy,
+        order_type: "limit".into(),
+        quantity: "1".into(),
+        filled_qty: "0".into(),
+        price: Some("99.00".into()),
+        trigger_price: None,
+        state: ExternalOrderState::Working,
+        reduce_only: false,
+        cancel: None,
+        ts_event: 10,
+    });
+    let ext_ws = WsClient::connect(
+        addr,
+        &format!("{SIM1_BASE}/external_orders/E1"),
+        "dev-alice",
+    );
+    let snap = ext_ws.recv(Duration::from_secs(2));
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(snap["external_order"]["order_id"], "E1");
+
+    // Capture Bob's response body for an unknown id to compare byte for byte.
+    let unknown_reader = std::thread::spawn(move || {
+        http_raw(
+            addr,
+            "GET",
+            &format!("{SIM2_BASE}/orders/{ID_5}"),
+            "dev-bob",
+            None,
+        )
+    });
+    let q = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q["type"], "query_command");
+    assert_eq!(q["command_id"], ID_5);
+    assert_eq!(q["account"], "SIM-002");
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_5.into(),
+        account: "SIM-002".into(),
+        state: CommandState::NotReceived,
+        code: None,
+        message: None,
+    });
+    let (unknown_status, unknown_raw) = unknown_reader.join().unwrap();
+    assert_eq!(unknown_status, 404, "{unknown_raw}");
+    let unknown_parsed: Value = serde_json::from_str(unknown_raw.trim()).unwrap();
+    assert_eq!(unknown_parsed["error"]["code"], "not_received");
+    assert_eq!(unknown_parsed["error"]["started_at"], STARTED_AT);
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        PanicClose,
+        ExternalCancel,
+        Settings,
+    }
+
+    let cases = [
+        (Kind::PanicClose, ID_1, "panic close refused"),
+        (Kind::ExternalCancel, ID_2, "external cancel refused"),
+        (Kind::Settings, ID_3, "settings refused"),
+    ];
+
+    for (kind, id, err_msg) in cases {
+        // 1. Bob's read of `id` on SIM-002 waits for an answer from the engine.
+        let bob = std::thread::spawn(move || {
+            http_raw(
+                addr,
+                "GET",
+                &format!("{SIM2_BASE}/orders/{id}"),
+                "dev-bob",
+                None,
+            )
+        });
+        let q = conn.recv_cmd(Duration::from_secs(2));
+        assert_eq!(q["type"], "query_command");
+        assert_eq!(q["command_id"], id);
+        assert_eq!(q["account"], "SIM-002");
+
+        // 2. While Bob waits, Alice issues her non-order command with the same `id` on SIM-001.
+        let alice_blocking = match kind {
+            Kind::PanicClose => {
+                let body = json!({"op": "panic_close", "command_id": id}).to_string();
+                let h = std::thread::spawn(move || {
+                    http(addr, "POST", SIM1_BASE, "dev-alice", Some(&body))
+                });
+                let cmd = conn.recv_cmd(Duration::from_secs(2));
+                assert_eq!(cmd["type"], "panic_close");
+                assert_eq!(cmd["command_id"], id);
+                Some(h)
+            }
+            Kind::ExternalCancel => {
+                let body = json!({"op": "cancel", "command_id": id}).to_string();
+                let (s, b) = http(
+                    addr,
+                    "POST",
+                    &format!("{SIM1_BASE}/external_orders/E1"),
+                    "dev-alice",
+                    Some(&body),
+                );
+                assert_eq!(s, 202, "{b}");
+                assert_eq!(b["external_order"]["cancel"]["state"], "pending");
+                let cmd = conn.recv_cmd(Duration::from_secs(2));
+                assert_eq!(cmd["type"], "cancel_external_order");
+                assert_eq!(cmd["command_id"], id);
+                let pending_ev = ext_ws.recv(Duration::from_secs(2));
+                assert_eq!(pending_ev["type"], "external_order_update");
+                assert_eq!(
+                    pending_ev["external_order"]["cancel"]["state"], "pending",
+                    "{pending_ev}"
+                );
+                None
+            }
+            Kind::Settings => {
+                let body = json!({
+                    "op": "set",
+                    "command_id": id,
+                    "settings": {"warnings_confirm": "off"},
+                })
+                .to_string();
+                let h = std::thread::spawn(move || {
+                    http(
+                        addr,
+                        "POST",
+                        &format!("{SIM1_BASE}/settings"),
+                        "dev-alice",
+                        Some(&body),
+                    )
+                });
+                let cmd = conn.recv_cmd(Duration::from_secs(2));
+                assert_eq!(cmd["type"], "set_account_settings");
+                assert_eq!(cmd["command_id"], id);
+                Some(h)
+            }
+        };
+
+        // 3. Engine refuses Alice's command with `invalid_state` BEFORE answering Bob.
+        conn.send(&EngineMessage::Error {
+            command_id: Some(id.into()),
+            code: ErrorCode::InvalidState,
+            message: err_msg.into(),
+        });
+
+        // 4. Alice sees the refusal at once (before Bob's answer), just as without Bob's read.
+        match kind {
+            Kind::PanicClose => {
+                let (s, b) = alice_blocking.unwrap().join().unwrap();
+                assert_eq!(s, 200, "{b}");
+                assert_eq!(b["command_id"], id);
+                assert_eq!(b["complete"], false);
+                assert_eq!(b["reason"], format!("invalid_state: {err_msg}"));
+                assert_eq!(b["results"], json!([]));
+            }
+            Kind::ExternalCancel => {
+                let ev = ext_ws.recv(Duration::from_secs(2));
+                assert_eq!(ev["type"], "external_order_update");
+                assert_eq!(ev["external_order"]["cancel"]["command_id"], id);
+                assert_eq!(ev["external_order"]["cancel"]["state"], "refused");
+                assert_eq!(
+                    ev["external_order"]["cancel"]["reason"],
+                    format!("invalid_state: {err_msg}")
+                );
+                let (s, b) = http(
+                    addr,
+                    "GET",
+                    &format!("{SIM1_BASE}/external_orders/E1"),
+                    "dev-alice",
+                    None,
+                );
+                assert_eq!(s, 200, "{b}");
+                assert_eq!(b["external_order"]["cancel"]["state"], "refused");
+            }
+            Kind::Settings => {
+                let (s, b) = alice_blocking.unwrap().join().unwrap();
+                assert_eq!(s, 409, "{b}");
+                assert_eq!(b["error"]["code"], "conflict");
+                assert_eq!(b["error"]["message"], err_msg);
+            }
+        }
+
+        // 5. Now the engine answers Bob's waiting query with `not_received`.
+        conn.send(&EngineMessage::CommandStatus {
+            command_id: id.into(),
+            account: "SIM-002".into(),
+            state: CommandState::NotReceived,
+            code: None,
+            message: None,
+        });
+        let (bob_status, bob_raw) = bob.join().unwrap();
+        assert_eq!(bob_status, 404, "{bob_raw}");
+        assert_eq!(
+            bob_raw.replace(id, "<ID>"),
+            unknown_raw.replace(ID_5, "<ID>"),
+            "Bob's answer for {id} must match unknown id byte for byte"
+        );
+
+        // 6. Alice reading her own non-order command id gets 404 not_found without asking.
+        let (own_s, own_b) = http(
+            addr,
+            "GET",
+            &format!("{SIM1_BASE}/orders/{id}"),
+            "dev-alice",
+            None,
+        );
+        assert_eq!(own_s, 404, "{own_b}");
+        assert_eq!(own_b["error"]["code"], "not_found");
+        assert!(own_b["error"].get("started_at").is_none());
+        conn.assert_no_cmd(Duration::from_millis(80));
+    }
+}
+
+#[test]
+fn read_own_running_panic_close_id_is_not_found_without_asking_and_clx_finishes() {
+    let (_dir, _listener, gw, mut conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+
+    let body = json!({"op": "panic_close", "command_id": ID_1}).to_string();
+    let clx = std::thread::spawn(move || http(addr, "POST", SIM1_BASE, "dev-alice", Some(&body)));
+    let cmd = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(cmd["type"], "panic_close");
+    assert_eq!(cmd["command_id"], ID_1);
+
+    // Panic close is acknowledged and still running.
+    conn.send(&EngineMessage::CommandReceived {
+        command_id: ID_1.into(),
+        client_order_id: String::new(),
+        duplicate: false,
+    });
+
+    // Alice reads her own running panic close id as an order: 404 not_found without asking.
+    let (s, b) = http(
+        addr,
+        "GET",
+        &format!("{SIM1_BASE}/orders/{ID_1}"),
+        "dev-alice",
+        None,
+    );
+    assert_eq!(s, 404, "{b}");
+    assert_eq!(b["error"]["code"], "not_found");
+    assert!(b["error"].get("started_at").is_none());
+    conn.assert_no_cmd(Duration::from_millis(80));
+
+    // The panic close goes on and finishes normally.
+    conn.send(&EngineMessage::ClxSummary {
+        command_id: ID_1.into(),
+        results: Vec::new(),
+        incomplete_accounts: Vec::new(),
+        last: true,
+    });
+    let (cs, cb) = clx.join().unwrap();
+    assert_eq!(cs, 200, "{cb}");
+    assert_eq!(cb["command_id"], ID_1);
+    assert_eq!(cb["complete"], true);
+    assert_eq!(cb["results"], json!([]));
+}
+
+#[test]
+fn bob_read_of_alice_live_order_isolates_fill_conversion_and_netting_status() {
+    let (_dir, _listener, gw, mut conn) = start_gateway(Some(STARTED_AT));
+    let addr = gw.addr;
+
+    // Alice submits a live order ID_1 on SIM-001 and gets it accepted.
+    let submit = json!({
+        "op": "submit",
+        "command_id": ID_1,
+        "instrument": "cfd/SYN",
+        "side": "buy",
+        "order_type": "limit",
+        "quantity": "2",
+        "price": "99.50",
+    })
+    .to_string();
+    let (s, b) = http(
+        addr,
+        "POST",
+        &format!("{SIM1_BASE}/orders"),
+        "dev-alice",
+        Some(&submit),
+    );
+    assert_eq!(s, 202, "{b}");
+    let cmd = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(cmd["type"], "submit_order");
+    conn.send(&EngineMessage::CommandReceived {
+        command_id: ID_1.into(),
+        client_order_id: "O-live-1".into(),
+        duplicate: false,
+    });
+    conn.send(&order_event_msg(
+        "SIM-001",
+        ID_1,
+        None,
+        "O-live-1",
+        OrderEventKind::Accepted,
+        OrderStatus::Accepted,
+        Some("0"),
+        20,
+    ));
+
+    let order_ws = WsClient::connect(addr, &format!("{SIM1_BASE}/orders/{ID_1}"), "dev-alice");
+    let snap = order_ws.recv(Duration::from_secs(2));
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(snap["order"]["state"], "accepted");
+
+    // Capture Bob's unknown-id response to compare byte for byte.
+    let unknown_reader = std::thread::spawn(move || {
+        http_raw(
+            addr,
+            "GET",
+            &format!("{SIM2_BASE}/orders/{ID_5}"),
+            "dev-bob",
+            None,
+        )
+    });
+    let q_unk = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q_unk["type"], "query_command");
+    assert_eq!(q_unk["command_id"], ID_5);
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_5.into(),
+        account: "SIM-002".into(),
+        state: CommandState::NotReceived,
+        code: None,
+        message: None,
+    });
+    let (unknown_status, unknown_raw) = unknown_reader.join().unwrap();
+    assert_eq!(unknown_status, 404, "{unknown_raw}");
+
+    // Bob's read of Alice's live order ID_1 waits for an answer.
+    let bob = std::thread::spawn(move || {
+        http_raw(
+            addr,
+            "GET",
+            &format!("{SIM2_BASE}/orders/{ID_1}"),
+            "dev-bob",
+            None,
+        )
+    });
+    let q = conn.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q["type"], "query_command");
+    assert_eq!(q["command_id"], ID_1);
+    assert_eq!(q["account"], "SIM-002");
+
+    // While Bob waits: live fill, conversion, and netting_status arrive for Alice's order.
+    // Alice's watcher must see each once and at once, before Bob's answer.
+    conn.send(&order_event_msg(
+        "SIM-001",
+        ID_1,
+        None,
+        "O-live-1",
+        OrderEventKind::Filled,
+        OrderStatus::Filled,
+        Some("2"),
+        30,
+    ));
+    let ev_fill = order_ws.recv(Duration::from_secs(2));
+    assert_eq!(ev_fill["type"], "order_update");
+    assert_eq!(ev_fill["order"]["state"], "filled");
+    assert_eq!(ev_fill["order"]["filled_quantity"], "2");
+
+    let market_id = format!("{ID_1}.m");
+    conn.send(&EngineMessage::Conversion {
+        stage: ConversionStage::Started,
+        account: "SIM-001".into(),
+        order_command_id: ID_1.into(),
+        cause_command_id: ID_1.into(),
+        market_command_id: market_id.clone(),
+        route: ConversionRoute::Direct,
+        quantity: Some("2".into()),
+        reduce_only: Some(false),
+        reason: None,
+    });
+    let ev_conv = order_ws.recv(Duration::from_secs(2));
+    assert_eq!(ev_conv["type"], "order_update");
+    assert_eq!(ev_conv["order"]["converted_to"], market_id);
+
+    conn.send(&EngineMessage::NettingStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        legs: Vec::new(),
+        stopped: Some("stopped by venue".into()),
+        ts_event: 40,
+    });
+    let ev_net = order_ws.recv(Duration::from_secs(2));
+    assert_eq!(ev_net["type"], "order_update");
+    assert_eq!(ev_net["order"]["netting"]["stopped"], "stopped by venue");
+
+    order_ws.assert_none(
+        Duration::from_millis(80),
+        "no extra updates before Bob's answer",
+    );
+
+    // Now the engine answers Bob's query with `not_received`.
+    conn.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-002".into(),
+        state: CommandState::NotReceived,
+        code: None,
+        message: None,
+    });
+    let (bob_status, bob_raw) = bob.join().unwrap();
+    assert_eq!(bob_status, 404, "{bob_raw}");
+    assert_eq!(
+        bob_raw.replace(ID_1, "<ID>"),
+        unknown_raw.replace(ID_5, "<ID>"),
+        "Bob must get not_received matching unknown id byte for byte"
+    );
+
+    // Alice's watcher sees no duplicate after Bob's answer.
+    order_ws.assert_none(
+        Duration::from_millis(80),
+        "no duplicate updates after Bob's answer",
+    );
 }

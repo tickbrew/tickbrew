@@ -324,8 +324,8 @@ only when the bid/ask reaches its price or trigger (`docs/client-core-contract.m
   - Engine answers `not_received` (including for a command belonging to another account, which is answered exactly as
     one that was not received) → `404 {"error":{"code":"not_received","message":"…","started_at":<u64>}}`
     (`started_at` is omitted when the engine did not report it; conclusive only for a command sent after that moment).
-  - Non-command id (without asking), command of this account that is not of an order (`invalid_state`), or an answer
-    naming another account → `404` `not_found`.
+  - Non-command id or non-order command of this account known by this server (without asking), non-order command of
+    this account reported by the engine (`invalid_state`), or an answer naming another account → `404` `not_found`.
   - Engine link down, query bound reached, or no answer in 3 s → `503` `engine_unavailable` (the command stays
     `unknown` for the caller, never "not found").
 - watch → first `{"type":"snapshot","order":<order>}`, then `{"type":"order_update","order":<order>}` on every

@@ -570,8 +570,10 @@ struct Inner {
     /// Lower-case `command_id` of a cancel or modify -> (its order, its place in the order's `commands`).
     by_sub_command: HashMap<String, (usize, usize)>,
     // CLX command ids share the order command namespace, independently of the bounded reply cache.
-    clx_ids: HashSet<String>,
-    settings_ids: HashSet<String>,
+    /// Lower-case `command_id` of a panic close -> account keys in its scope.
+    clx_ids: HashMap<String, Vec<String>>,
+    /// Lower-case `command_id` of a settings update -> its account key.
+    settings_ids: HashMap<String, String>,
     /// Lower-case `command_id` of an external-order cancel -> `(account_key, order_id)`.
     external_cancel_ids: HashMap<String, (String, String)>,
     /// Legs of the `netting_plan` lines received so far of a plan still incomplete.
@@ -1147,8 +1149,8 @@ impl Inner {
         target: Option<&VirtualTarget>,
     ) -> Option<Submitted> {
         if self.by_sub_command.contains_key(key)
-            || self.clx_ids.contains(key)
-            || self.settings_ids.contains(key)
+            || self.clx_ids.contains_key(key)
+            || self.settings_ids.contains_key(key)
             || self.external_cancel_ids.contains_key(key)
         {
             return Some(Submitted::Conflict);
@@ -1174,8 +1176,8 @@ impl OrderBook {
                 orders: Vec::new(),
                 by_command: HashMap::new(),
                 by_sub_command: HashMap::new(),
-                clx_ids: HashSet::new(),
-                settings_ids: HashSet::new(),
+                clx_ids: HashMap::new(),
+                settings_ids: HashMap::new(),
                 external_cancel_ids: HashMap::new(),
                 plan_legs: HashMap::new(),
                 early: HashMap::new(),
@@ -1238,31 +1240,35 @@ impl OrderBook {
     }
 
     /// Reserve a previously unused CLX id atomically against all order commands and other CLX ids.
-    pub(crate) fn reserve_clx(&self, id: &str) -> bool {
+    pub(crate) fn reserve_clx(&self, id: &str, accounts: Vec<String>) -> bool {
         let mut inner = self.lock();
         let id = key(id);
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
-            || inner.settings_ids.contains(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
             || inner.external_cancel_ids.contains_key(&id)
         {
             return false;
         }
-        inner.clx_ids.insert(id)
+        inner.clx_ids.insert(id, accounts);
+        true
     }
 
     /// Settings ids remain reserved for the command registry's lifetime, including unknown outcomes.
-    pub(crate) fn reserve_settings(&self, id: &str) -> bool {
+    pub(crate) fn reserve_settings(&self, id: &str, account: &str) -> bool {
         let mut inner = self.lock();
         let id = key(id);
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
-            || inner.clx_ids.contains(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
             || inner.external_cancel_ids.contains_key(&id)
         {
             return false;
         }
-        inner.settings_ids.insert(id)
+        inner.settings_ids.insert(id, account.to_owned());
+        true
     }
 
     /// Checks whether `id` is already present in the shared command-id registry before reserving it.
@@ -1283,8 +1289,8 @@ impl OrderBook {
         }
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
-            || inner.clx_ids.contains(&id)
-            || inner.settings_ids.contains(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
         {
             return Some(ExternalCancelReservation::Conflict);
         }
@@ -1309,8 +1315,8 @@ impl OrderBook {
         }
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
-            || inner.clx_ids.contains(&id)
-            || inner.settings_ids.contains(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
         {
             return ExternalCancelReservation::Conflict;
         }
@@ -1431,14 +1437,36 @@ impl OrderBook {
         Some(inner.orders[idx].account.clone())
     }
 
-    /// Whether `command_id` is recorded as a cancel or modify sub-command on an order belonging
-    /// to an account other than `account`.
-    pub(crate) fn has_sub_command_of_other_account(&self, account: &str, command_id: &str) -> bool {
+    /// Whether `command_id` is recorded as a non-order command (cancel, modify, panic close,
+    /// settings, or external-order cancel) belonging to `account`.
+    pub(crate) fn is_non_order_command_of_account(&self, account: &str, command_id: &str) -> bool {
         let inner = self.lock();
+        let id = key(command_id);
         inner
             .by_sub_command
-            .get(&key(command_id))
-            .is_some_and(|&(idx, _)| inner.orders[idx].account != account)
+            .get(&id)
+            .is_some_and(|&(idx, _)| inner.orders[idx].account == account)
+            || inner
+                .clx_ids
+                .get(&id)
+                .is_some_and(|accounts| accounts.iter().any(|a| a == account))
+            || inner.settings_ids.get(&id).is_some_and(|a| a == account)
+            || inner
+                .external_cancel_ids
+                .get(&id)
+                .is_some_and(|(a, _)| a == account)
+    }
+
+    /// Whether `command_id` is known by this server in any form (order or non-order command,
+    /// of any account).
+    pub(crate) fn knows_command(&self, command_id: &str) -> bool {
+        let inner = self.lock();
+        let id = key(command_id);
+        inner.by_command.contains_key(&id)
+            || inner.by_sub_command.contains_key(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
+            || inner.external_cancel_ids.contains_key(&id)
     }
 
     /// Subscribes to one order and snapshots it under the same lock as its updates.
@@ -1483,8 +1511,8 @@ impl OrderBook {
         }
         let id_key = key(command_id);
         if inner.by_command.contains_key(&id_key)
-            || inner.clx_ids.contains(&id_key)
-            || inner.settings_ids.contains(&id_key)
+            || inner.clx_ids.contains_key(&id_key)
+            || inner.settings_ids.contains_key(&id_key)
             || inner.external_cancel_ids.contains_key(&id_key)
         {
             return Dispatched::Conflict;
@@ -2399,8 +2427,8 @@ impl Inner {
                 };
                 let id = key(command_id);
                 if self.by_sub_command.contains_key(&id)
-                    || self.clx_ids.contains(&id)
-                    || self.settings_ids.contains(&id)
+                    || self.clx_ids.contains_key(&id)
+                    || self.settings_ids.contains_key(&id)
                     || self.external_cancel_ids.contains_key(&id)
                 {
                     eprintln!("ignored order_snapshot {command_id}: command id is reserved");
@@ -3014,7 +3042,7 @@ mod tests {
             ),
             Dispatched::New(_, _)
         ));
-        assert!(book.reserve_clx("panic"));
+        assert!(book.reserve_clx("panic", vec!["SIM-001".into()]));
         let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
         let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
         for id in ["AA", "CANCEL", "MODIFY", "PANIC"] {
@@ -3426,7 +3454,7 @@ mod tests {
     fn settings_id_cannot_be_used_for_cancel() {
         let book = OrderBook::new(Hub::default());
         working(&book);
-        assert!(book.reserve_settings("SET"));
+        assert!(book.reserve_settings("SET", "SIM-001"));
         let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
         assert!(matches!(cancel(&book, "set"), Dispatched::Conflict));
         assert_eq!(
@@ -3439,7 +3467,7 @@ mod tests {
     fn settings_id_cannot_be_used_for_modify() {
         let book = OrderBook::new(Hub::default());
         working(&book);
-        assert!(book.reserve_settings("SET"));
+        assert!(book.reserve_settings("SET", "SIM-001"));
         let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
         assert!(matches!(modify(&book, "set"), Dispatched::Conflict));
         assert_eq!(
@@ -3452,7 +3480,7 @@ mod tests {
     fn settings_id_cannot_be_used_for_close() {
         let book = OrderBook::new(Hub::default());
         book.set_link_up();
-        assert!(book.reserve_settings("SET"));
+        assert!(book.reserve_settings("SET", "SIM-001"));
         assert!(matches!(
             book.submit(NewOrder {
                 closes_position: Some("P-1".into()),
@@ -3467,7 +3495,7 @@ mod tests {
     fn settings_id_snapshot_is_ignored_without_publishing() {
         let book = OrderBook::new(Hub::default());
         let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
-        assert!(book.reserve_settings("SET"));
+        assert!(book.reserve_settings("SET", "SIM-001"));
         restore(&book, &restored_snapshot("set"), Some("SIM-001"));
         assert!(book.orders_of("SIM-001").is_empty());
         assert!(rx.try_recv().is_err());

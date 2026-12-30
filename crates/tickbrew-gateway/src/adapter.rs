@@ -951,7 +951,11 @@ impl Module for Adapter {
                 if let Some(order) = self.orders.order_of_account(&account.key, &order_id) {
                     return Ok(json!({"order": order}));
                 }
-                if !tickbrew_proto::is_order_command_id(&order_id) {
+                if !tickbrew_proto::is_order_command_id(&order_id)
+                    || self
+                        .orders
+                        .is_non_order_command_of_account(&account.key, &order_id)
+                {
                     return Err(ApiError::not_found(format!("unknown order {order_id}")));
                 }
                 match self
@@ -3482,9 +3486,18 @@ mod netting_tests {
             conflict
         );
         // External cancel id also conflicts with settings set and CLX in the shared registry.
-        assert!(!f.orders.reserve_settings(&id(1)));
-        assert!(!f.orders.reserve_clx(&id(1)));
-        assert!(f.orders.reserve_settings(&id(7)));
+        assert!(
+            !f.orders
+                .reserve_settings(&id(1), "sim/TickBrew/sim/SIM-001")
+        );
+        assert!(
+            !f.orders
+                .reserve_clx(&id(1), vec!["sim/TickBrew/sim/SIM-001".into()])
+        );
+        assert!(
+            f.orders
+                .reserve_settings(&id(7), "sim/TickBrew/sim/SIM-001")
+        );
         assert_eq!(
             f.exec(
                 "external_orders/E2",
@@ -3493,7 +3506,10 @@ mod netting_tests {
             .await,
             conflict
         );
-        assert!(f.orders.reserve_clx(&id(8)));
+        assert!(
+            f.orders
+                .reserve_clx(&id(8), vec!["sim/TickBrew/sim/SIM-001".into()])
+        );
         assert_eq!(
             f.exec(
                 "external_orders/E2",
@@ -5054,7 +5070,11 @@ mod netting_tests {
             assert!(watch.rx.try_recv().is_err(), "{tail}: nothing published");
         }
         for n in 2..=6 {
-            assert!(f.orders.reserve_clx(&id(n)), "{n} is not reserved");
+            assert!(
+                f.orders
+                    .reserve_clx(&id(n), vec!["sim/TickBrew/sim/SIM-001".into()]),
+                "{n} is not reserved"
+            );
         }
 
         tokio::time::timeout(Duration::from_secs(2), engine)

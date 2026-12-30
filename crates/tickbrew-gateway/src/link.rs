@@ -1434,13 +1434,7 @@ fn apply_engine_line(
             {
                 let answered_key = command_id.to_ascii_lowercase();
                 let consumes = outstanding.get(&answered_key).is_some_and(|pending| {
-                    if pending.from_read
-                        && (orders.order_account(command_id).is_some()
-                            || orders.has_sub_command_of_other_account(
-                                &pending.expected_account_key,
-                                command_id,
-                            ))
-                    {
+                    if pending.from_read && orders.knows_command(command_id) {
                         return false;
                     }
                     code == ErrorCode::InvalidState
@@ -1528,6 +1522,10 @@ fn handle_read_query(
         .is_some()
     {
         let _ = req.reply.send(Ok(ReadQueryOutcome::AlreadyInBook));
+        return;
+    }
+    if orders.is_non_order_command_of_account(&req.account_key, &req.command_id) {
+        let _ = req.reply.send(Ok(ReadQueryOutcome::NotAnOrder));
         return;
     }
     let key = req.command_id.to_ascii_lowercase();
