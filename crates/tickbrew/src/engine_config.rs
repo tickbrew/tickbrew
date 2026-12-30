@@ -8,7 +8,7 @@
 use std::{
     ffi::OsString,
     io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -23,6 +23,7 @@ const USAGE: &str = "usage: tickbrew engine-config --config <file> --output <pat
 Write the part of a configuration that the engine reads, for an engine that no server starts: the accounts,
 the instruments and the engine's settings; never users, tokens, administrators or owners. It is what
 `tickbrew serve --config` writes for its own engine. The file has mode 0600 and is replaced as a whole.
+An output that opens the same file as --config is refused.
 
   --config <file>  the configuration of the server
   --output <path>  where to write it; a symbolic link there is replaced, not followed
@@ -106,11 +107,25 @@ fn run(options: &Options) -> Result<(), ServeError> {
             output.display()
         )));
     }
+    if same_file(&options.config, output) {
+        return Err(ServeError::Permanent(anyhow!(
+            "{} is the configuration itself",
+            output.display()
+        )));
+    }
     replace(output, config.engine_config_json().as_bytes()).map_err(|e| {
         classify_permanent_or_io(
             anyhow::Error::new(e).context(format!("cannot write {}", output.display())),
         )
     })
+}
+
+/// True when both paths exist and open the same file (same device and inode), following symbolic links.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
 /// Why the configuration was not taken, without any value of it: the parser and the rules quote what they

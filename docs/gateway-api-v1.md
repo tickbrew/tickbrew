@@ -70,9 +70,11 @@ what the engine reported.
   engine that no server starts (`docs/engine-outlives-gateway.md` § Without the guard): the bytes that `serve` writes
   to `engine-config.json`, never users, tokens, administrators or owners. Both options are required. The file has
   mode `0600` and is replaced as a whole; an output that is a symbolic link is replaced, not followed, and one that
-  is a directory is refused. Exit statuses: `0` written (one line on stdout says where); `1` a passing failure (no
-  space left, an I/O error); `2` wrong arguments or configuration, or a directory that is missing or not writable.
-  With `1` and `2` the reason goes to stderr, without any value of the configuration, and nothing is left behind.
+  is a directory is refused. An output that opens the same file as `--config` (through a relative path, a symbolic
+  link in either path, or a hard link) is refused with `2`, leaving the file untouched. Exit statuses: `0` written
+  (one line on stdout says where); `1` a passing failure (no space left, an I/O error); `2` wrong arguments or
+  configuration, or a directory that is missing or not writable. With `1` and `2` the reason goes to stderr, without
+  any value of the configuration, and nothing is left behind.
 - `tickbrew engine-stop [--runtime-dir <dir>] [--state-dir <dir>] [--engine-socket <path>]`, with the defaults of
   `serve`, stops in order an engine that was left without a server (`docs/engine-outlives-gateway.md` § The
   Gateway). It takes the locks of `serve` and holds them until it ends, so no server starts or takes the engine

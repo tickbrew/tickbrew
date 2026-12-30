@@ -337,3 +337,78 @@ fn a_passing_failure_is_1_and_leaves_the_old_file_alone() {
     );
     assert_eq!(scratch.left(), ["engine-config.json"]);
 }
+
+#[test]
+fn refuses_to_overwrite_the_configuration_itself() {
+    let scratch = Scratch::new();
+    let config = scratch.config();
+    let orig_ino = std::fs::metadata(&config).unwrap().ino();
+    let cfg_link = scratch.0.path().join("cfg-link.json");
+    let out_link = scratch.out().join("out-link.json");
+    let hard = scratch.out().join("hard.json");
+    std::os::unix::fs::symlink(&config, &cfg_link).unwrap();
+    std::os::unix::fs::symlink(&config, &out_link).unwrap();
+    std::fs::hard_link(&config, &hard).unwrap();
+
+    let cases: Vec<(&str, PathBuf, PathBuf)> = vec![
+        ("same path", config.clone(), config.clone()),
+        (
+            "relative output",
+            config.clone(),
+            PathBuf::from("gateway.json"),
+        ),
+        (
+            "relative config",
+            PathBuf::from("./gateway.json"),
+            config.clone(),
+        ),
+        ("symlink config", cfg_link.clone(), config.clone()),
+        ("symlink output", config.clone(), out_link.clone()),
+        ("both symlinks", cfg_link.clone(), out_link.clone()),
+        ("hard link output", config.clone(), hard.clone()),
+        ("hard link config", hard.clone(), config.clone()),
+    ];
+
+    for (label, cfg, out) in cases {
+        let mut command = engine_config(&cfg, &out);
+        command.current_dir(scratch.0.path());
+        let line = refused(&run(command), 2);
+        assert!(
+            line.contains("is the configuration itself"),
+            "{label}: {line}"
+        );
+        for secret in [
+            "tok-zelda-secret",
+            "tok-orion-secret",
+            "userzelda",
+            "userorion",
+        ] {
+            assert!(!line.contains(secret), "{label} leaked {secret}: {line}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            CONFIG,
+            "{label}: config was modified"
+        );
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().ino(),
+            orig_ino,
+            "{label}: config inode changed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&out_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{label}: symlink output was replaced"
+        );
+        assert_eq!(scratch.left(), ["hard.json", "out-link.json"], "{label}");
+    }
+
+    let mut help = Command::new(BIN);
+    help.args(["engine-config", "--help"]);
+    let out = run(help);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let usage = text(&out.stdout);
+    assert!(usage.contains("same file as --config"), "{usage}");
+}
