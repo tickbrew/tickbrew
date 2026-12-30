@@ -16,7 +16,9 @@ use super::{
     settings::AgentName,
 };
 
-const MAX_SEGMENT_LEN: usize = 64;
+const MAX_VIEW_ID_LEN: usize = 64;
+const MAX_WORKSPACE_SEGMENT_LEN: usize = 512;
+const HEX_RUN_LIMIT: usize = 64;
 
 /// Event class of a control record line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,22 +139,65 @@ enum RecordPathInner {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordPath(RecordPathInner);
 
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `text` contains a contiguous run of 64 or more ASCII hex digits
+/// (in any letter case) after percent-decoding `%XX` escapes.
+fn contains_hex_run_64(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut run = 0usize;
+    while i < bytes.len() {
+        let decoded = if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            ) {
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        if decoded.is_ascii_hexdigit() {
+            run += 1;
+            if run >= HEX_RUN_LIMIT {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
 fn is_valid_view_id(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= MAX_SEGMENT_LEN
+        && id.len() <= MAX_VIEW_ID_LEN
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !contains_hex_run_64(id)
 }
 
 fn is_valid_workspace_segment(seg: &str) -> bool {
     !seg.is_empty()
-        && seg.len() <= MAX_SEGMENT_LEN
+        && seg.len() <= MAX_WORKSPACE_SEGMENT_LEN
         && seg != "."
         && seg != ".."
         && seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%'))
+        && !contains_hex_run_64(seg)
 }
 
 impl RecordPath {

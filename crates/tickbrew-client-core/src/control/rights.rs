@@ -546,6 +546,9 @@ pub enum ApplyForbidden {
     SetPrivacy,
     /// A touched view has an unknown view kind that maps to no control module.
     UnknownViewKind(String),
+    /// Refused based on workspace contents while the agent lacks `workspace:r`;
+    /// reveals no view id, view kind, link group, or module name.
+    Opaque,
 }
 
 impl fmt::Display for ApplyForbidden {
@@ -568,6 +571,7 @@ impl fmt::Display for ApplyForbidden {
                     "view kind {kind:?} has no control module and is forbidden"
                 )
             }
+            Self::Opaque => f.write_str("apply refused"),
         }
     }
 }
@@ -739,7 +743,11 @@ pub fn required_rights_for_apply(
 /// Evaluates an `apply` batch for `grant` by walking `ops` in order on a copy using [`Workspace::apply`].
 ///
 /// Checks `(workspace, w)` first and checks each operation's rights before applying it to the copy,
-/// refusing unauthorized batches without mutating `workspace` or leaking later validation details.
+/// refusing unauthorized batches without mutating `workspace`.
+///
+/// When `grant` lacks `workspace:r`, every refusal that depends on the contents of `workspace`
+/// collapses to [`ApplyForbidden::Opaque`] without revealing view ids, kinds, link groups, or
+/// modules. When `grant` has `workspace:r`, the detailed errors are returned.
 pub fn check_apply_rights(
     grant: &AgentGrant,
     workspace: &Workspace,
@@ -749,23 +757,63 @@ pub fn check_apply_rights(
     check_rights(grant, &[ws_write])
         .map_err(|missing| ApplyCheckError::Forbidden(ApplyForbidden::MissingRights(missing)))?;
 
-    let mut copy = workspace.clone();
     if ops.is_empty() {
-        copy.apply(ops).map_err(ApplyCheckError::Invalid)?;
-        unreachable!("Workspace::apply rejects empty ops");
+        return Err(ApplyCheckError::Invalid(WorkspaceError::Invalid(
+            "ops must not be empty".to_owned(),
+        )));
     }
 
+    let has_ws_read = grant.has(ControlModule::Workspace, ControlRight::Read);
+
+    if !has_ws_read {
+        for op in ops {
+            match op {
+                WorkspaceOp::SetPrivacy { .. } => {
+                    return Err(ApplyCheckError::Forbidden(ApplyForbidden::SetPrivacy));
+                }
+                WorkspaceOp::SetWindow { .. } => {
+                    return Err(ApplyCheckError::Unsupported(
+                        "set_window is unsupported in this delivery".to_owned(),
+                    ));
+                }
+                WorkspaceOp::AddView { view, .. } if !view.kind.is_empty() => {
+                    let right = view_kind_write_right(&view.kind)?;
+                    check_rights(grant, &[right]).map_err(|missing| {
+                        ApplyCheckError::Forbidden(ApplyForbidden::MissingRights(missing))
+                    })?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut copy = workspace.clone();
     let mut required = vec![ws_write];
 
     for op in ops {
-        let extra = extra_rights_for_op(&copy, op)?;
-        check_rights(grant, &extra).map_err(|missing| {
-            ApplyCheckError::Forbidden(ApplyForbidden::MissingRights(missing))
-        })?;
+        let extra = match extra_rights_for_op(&copy, op) {
+            Ok(extra) => extra,
+            Err(_) if !has_ws_read => {
+                return Err(ApplyCheckError::Forbidden(ApplyForbidden::Opaque));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if let Err(missing) = check_rights(grant, &extra) {
+            return Err(if has_ws_read {
+                ApplyCheckError::Forbidden(ApplyForbidden::MissingRights(missing))
+            } else {
+                ApplyCheckError::Forbidden(ApplyForbidden::Opaque)
+            });
+        }
         required.extend(extra);
         copy.revision = workspace.revision;
-        copy.apply(std::slice::from_ref(op))
-            .map_err(ApplyCheckError::Invalid)?;
+        if let Err(err) = copy.apply(std::slice::from_ref(op)) {
+            return Err(if has_ws_read {
+                ApplyCheckError::Invalid(err)
+            } else {
+                ApplyCheckError::Forbidden(ApplyForbidden::Opaque)
+            });
+        }
     }
 
     required.sort();

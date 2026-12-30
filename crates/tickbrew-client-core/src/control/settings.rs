@@ -129,11 +129,28 @@ impl Drop for AgentToken {
     }
 }
 
-/// SHA-256 digest of a 32-byte agent token.
+/// Opaque credential digest of a 32-byte agent token.
 ///
-/// Its `Debug` implementation never prints the digest bytes or hex representation.
-#[derive(Clone, PartialEq, Eq)]
+/// Can only be compared for equality (`PartialEq`, `Eq`); its `Debug` implementation never prints
+/// the digest bytes or hex representation, and it exposes no accessor.
+#[derive(Clone)]
 pub struct AgentTokenDigest([u8; TOKEN_BYTES_LEN]);
+
+impl PartialEq for AgentTokenDigest {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            use subtle::ConstantTimeEq;
+            bool::from(self.0.ct_eq(&other.0))
+        }
+        #[cfg(not(unix))]
+        {
+            self.0 == other.0
+        }
+    }
+}
+
+impl Eq for AgentTokenDigest {}
 
 impl AgentTokenDigest {
     #[cfg(unix)]
@@ -224,6 +241,12 @@ impl ControlSettings {
 
     pub fn agent(&self, name: &AgentName) -> Option<&AgentGrant> {
         self.agents.get(name).map(|entry| &entry.grant)
+    }
+
+    /// Returns an opaque credential value for `name` that can only be compared for equality,
+    /// allowing a caller to detect when an agent was removed and re-added with a new token.
+    pub fn agent_token_digest(&self, name: &AgentName) -> Option<&AgentTokenDigest> {
+        self.agents.get(name).map(|entry| &entry.token_sha256)
     }
 
     pub fn grants(&self) -> impl Iterator<Item = (&AgentName, &AgentGrant)> {
@@ -683,21 +706,6 @@ enum MetaStamp {
 
 #[cfg(unix)]
 impl MetaStamp {
-    #[allow(clippy::unnecessary_cast)]
-    fn from_stat(stat: &rustix::fs::Stat) -> Self {
-        Self::Present {
-            dev: stat.st_dev as u64,
-            ino: stat.st_ino as u64,
-            size: stat.st_size as u64,
-            mode: stat.st_mode as u32,
-            uid: stat.st_uid,
-            mtime_sec: stat.st_mtime as i64,
-            mtime_nsec: stat.st_mtime_nsec as i64,
-            ctime_sec: stat.st_ctime as i64,
-            ctime_nsec: stat.st_ctime_nsec as i64,
-        }
-    }
-
     fn from_lstat(path: &Path) -> Self {
         use std::os::unix::fs::MetadataExt;
         match std::fs::symlink_metadata(path) {
@@ -794,8 +802,12 @@ impl fmt::Display for SettingsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(msg) => write!(f, "invalid control settings: {msg}"),
-            Self::AgentAlreadyExists(name) => write!(f, "agent {name:?} already exists"),
-            Self::AgentNotFound(name) => write!(f, "agent {name:?} does not exist"),
+            Self::AgentAlreadyExists(name) => {
+                write!(f, "agent {:?} already exists", name.as_str())
+            }
+            Self::AgentNotFound(name) => {
+                write!(f, "agent {:?} does not exist", name.as_str())
+            }
             Self::Unsupported => {
                 f.write_str("control settings file is not supported on this platform")
             }
@@ -824,74 +836,78 @@ impl ControlSettingsFile {
     /// Loads `control.json` strictly, checking owner and mode on the opened file descriptor.
     #[cfg(unix)]
     pub fn load(&self) -> Result<SettingsSnapshot, SettingsError> {
+        self.load_with_hook(|| {})
+    }
+
+    #[cfg(unix)]
+    fn load_with_hook(&self, on_refusal: impl FnOnce()) -> Result<SettingsSnapshot, SettingsError> {
         use std::io::Read;
         use std::os::fd::AsFd;
 
         use super::unix_fs::{FsCheckError, open_existing_dir, open_existing_regular_file};
         use crate::workspace_file::parent_dir;
 
+        // Probe before opening so any repair or replacement that races with this load
+        // leaves the returned stamp stale and forces the next check to reload.
+        let stamp = SettingsStamp::probe(&self.path);
+
         let Some(file_name) = self.path.file_name() else {
+            on_refusal();
             return Ok(SettingsSnapshot {
                 load: SettingsLoad::Invalid(
                     "control settings path must have a file name".to_owned(),
                 ),
-                stamp: SettingsStamp::probe(&self.path),
+                stamp,
             });
         };
         let parent = parent_dir(&self.path);
 
-        let (dir_fd, dir_stat) = match open_existing_dir(parent, "control settings") {
+        let (dir_fd, _dir_stat) = match open_existing_dir(parent, "control settings") {
             Ok(Some(opened)) => opened,
             Ok(None) => {
                 return Ok(SettingsSnapshot {
                     load: SettingsLoad::Missing,
-                    stamp: SettingsStamp {
-                        parent: MetaStamp::Missing,
-                        file: MetaStamp::Missing,
-                    },
+                    stamp,
                 });
             }
             Err(FsCheckError::Invalid(reason)) => {
+                on_refusal();
                 return Ok(SettingsSnapshot {
                     load: SettingsLoad::Invalid(reason),
-                    stamp: SettingsStamp::probe(&self.path),
+                    stamp,
                 });
             }
             Err(FsCheckError::Io(err)) => return Err(SettingsError::Io(err)),
         };
 
-        let (mut file, file_stat) =
+        let (mut file, _file_stat) =
             match open_existing_regular_file(dir_fd.as_fd(), file_name, "control settings") {
                 Ok(Some(opened)) => opened,
                 Ok(None) => {
                     return Ok(SettingsSnapshot {
                         load: SettingsLoad::Missing,
-                        stamp: SettingsStamp {
-                            parent: MetaStamp::from_stat(&dir_stat),
-                            file: MetaStamp::Missing,
-                        },
+                        stamp,
                     });
                 }
                 Err(FsCheckError::Invalid(reason)) => {
+                    on_refusal();
                     return Ok(SettingsSnapshot {
                         load: SettingsLoad::Invalid(reason),
-                        stamp: SettingsStamp::probe(&self.path),
+                        stamp,
                     });
                 }
                 Err(FsCheckError::Io(err)) => return Err(SettingsError::Io(err)),
             };
-
-        let stamp = SettingsStamp {
-            parent: MetaStamp::from_stat(&dir_stat),
-            file: MetaStamp::from_stat(&file_stat),
-        };
 
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(SettingsError::Io)?;
 
         let load = match ControlSettings::parse_strict_json(&bytes) {
             Ok(settings) => SettingsLoad::Loaded(settings),
-            Err(reason) => SettingsLoad::Invalid(reason),
+            Err(reason) => {
+                on_refusal();
+                SettingsLoad::Invalid(reason)
+            }
         };
 
         Ok(SettingsSnapshot { load, stamp })
@@ -1071,4 +1087,49 @@ fn generate_token() -> Result<(AgentToken, AgentTokenDigest), SettingsError> {
 #[cfg(not(unix))]
 fn generate_token() -> Result<(AgentToken, AgentTokenDigest), SettingsError> {
     Err(SettingsError::Unsupported)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn load_takes_stamp_before_opening_so_mid_load_repair_is_not_missed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cfg");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("control.json");
+        let store = ControlSettingsFile::new(&path);
+        let helper = AgentName::parse("helper").unwrap();
+        store.add_agent(&helper).unwrap();
+
+        // 1) Refused file (wide mode 0644) repaired to 0600 after refusal must still show changed.
+        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        let snap = store
+            .load_with_hook(|| {
+                fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+            })
+            .unwrap();
+        assert!(matches!(snap.load, SettingsLoad::Invalid(_)));
+        assert!(
+            snap.stamp.has_changed(&path),
+            "stamp taken before open must detect repair of refused file"
+        );
+
+        // 2) Refused directory (mode 0777) repaired to 0700 after refusal must still show changed.
+        fs::set_permissions(&dir, Permissions::from_mode(0o777)).unwrap();
+        let snap_dir = store
+            .load_with_hook(|| {
+                fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+            })
+            .unwrap();
+        assert!(matches!(snap_dir.load, SettingsLoad::Invalid(_)));
+        assert!(
+            snap_dir.stamp.has_changed(&path),
+            "stamp taken before open must detect repair of refused directory"
+        );
+    }
 }

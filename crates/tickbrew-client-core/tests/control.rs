@@ -234,10 +234,13 @@ fn apply_remove_and_add_without_right_on_kind_is_refused() {
         .id
         .clone();
 
-    // Agent has workspace: w and watchlist: w, but NOT chart: w.
+    // Agent has workspace: w and watchlist: w, but NOT chart: w (nor workspace: r).
     let grant = AgentGrant::empty()
         .with_right(ControlModule::Workspace, ControlRight::Write)
         .with_right(ControlModule::Watchlist, ControlRight::Write);
+    let grant_with_read = grant
+        .clone()
+        .with_right(ControlModule::Workspace, ControlRight::Read);
 
     let ops = vec![
         WorkspaceOp::RemoveView { id: chart_id },
@@ -250,6 +253,10 @@ fn apply_remove_and_add_without_right_on_kind_is_refused() {
 
     assert_eq!(
         check_apply_rights(&grant, &ws, &ops),
+        Err(ApplyCheckError::Forbidden(ApplyForbidden::Opaque))
+    );
+    assert_eq!(
+        check_apply_rights(&grant_with_read, &ws, &ops),
         Err(ApplyCheckError::Forbidden(ApplyForbidden::MissingRights(
             vec![req(ControlModule::Chart, ControlRight::Write)]
         )))
@@ -289,6 +296,9 @@ fn apply_bind_group_checks_every_view_kind_and_group_filled_earlier_in_batch() {
     let no_chart = AgentGrant::empty()
         .with_right(ControlModule::Workspace, ControlRight::Write)
         .with_right(ControlModule::Watchlist, ControlRight::Write);
+    let no_chart_with_read = no_chart
+        .clone()
+        .with_right(ControlModule::Workspace, ControlRight::Read);
     let bind_a = vec![WorkspaceOp::Bind {
         group: Some("A".to_owned()),
         view: None,
@@ -296,6 +306,10 @@ fn apply_bind_group_checks_every_view_kind_and_group_filled_earlier_in_batch() {
     }];
     assert_eq!(
         check_apply_rights(&no_chart, &ws, &bind_a),
+        Err(ApplyCheckError::Forbidden(ApplyForbidden::Opaque))
+    );
+    assert_eq!(
+        check_apply_rights(&no_chart_with_read, &ws, &bind_a),
         Err(ApplyCheckError::Forbidden(ApplyForbidden::MissingRights(
             vec![req(ControlModule::Chart, ControlRight::Write)]
         )))
@@ -308,6 +322,10 @@ fn apply_bind_group_checks_every_view_kind_and_group_filled_earlier_in_batch() {
     }];
     assert_eq!(
         check_apply_rights(&no_chart, &ws, &delete_a),
+        Err(ApplyCheckError::Forbidden(ApplyForbidden::Opaque))
+    );
+    assert_eq!(
+        check_apply_rights(&no_chart_with_read, &ws, &delete_a),
         Err(ApplyCheckError::Forbidden(ApplyForbidden::MissingRights(
             vec![req(ControlModule::Chart, ControlRight::Write)]
         )))
@@ -559,6 +577,273 @@ fn apply_distinguishes_forbidden_unsupported_and_invalid() {
     ));
 }
 
+#[test]
+fn apply_set_live_on_existing_view_with_only_workspace_write_is_refused() {
+    let ws = Workspace::first("alice", "main");
+    let chart_id = ws
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "chart")
+        .unwrap()
+        .id
+        .clone();
+
+    let ws_w_only = AgentGrant::empty().with_right(ControlModule::Workspace, ControlRight::Write);
+    assert!(matches!(
+        check_apply_rights(
+            &ws_w_only,
+            &ws,
+            &[WorkspaceOp::SetLive {
+                id: chart_id.clone(),
+                live: ViewLive::default(),
+            }]
+        ),
+        Err(ApplyCheckError::Forbidden(_))
+    ));
+
+    let ws_rw_only = AgentGrant::empty()
+        .with_right(ControlModule::Workspace, ControlRight::Read)
+        .with_right(ControlModule::Workspace, ControlRight::Write);
+    assert_eq!(
+        check_apply_rights(
+            &ws_rw_only,
+            &ws,
+            &[WorkspaceOp::SetLive {
+                id: chart_id.clone(),
+                live: ViewLive::default(),
+            }]
+        ),
+        Err(ApplyCheckError::Forbidden(ApplyForbidden::MissingRights(
+            vec![req(ControlModule::Chart, ControlRight::Write)]
+        )))
+    );
+
+    let ws_and_chart = AgentGrant::empty()
+        .with_right(ControlModule::Workspace, ControlRight::Write)
+        .with_right(ControlModule::Chart, ControlRight::Write);
+    assert_eq!(
+        check_apply_rights(
+            &ws_and_chart,
+            &ws,
+            &[WorkspaceOp::SetLive {
+                id: chart_id,
+                live: ViewLive::default(),
+            }]
+        ),
+        Ok(sorted(vec![
+            req(ControlModule::Workspace, ControlRight::Write),
+            req(ControlModule::Chart, ControlRight::Write),
+        ]))
+    );
+}
+
+#[test]
+fn apply_without_workspace_read_hides_workspace_contents_and_with_read_keeps_details() {
+    let mut ws = Workspace::first("alice", "main");
+    ws.layout.link_groups.push(LinkGroup {
+        id: "U".to_owned(),
+        color: "#111111".to_owned(),
+        extra: BTreeMap::new(),
+    });
+    ws.apply(&[WorkspaceOp::AddView {
+        view: plain_view("v-future", "dom", Some("U")),
+        window: "w-main".to_owned(),
+        path: vec![1],
+    }])
+    .unwrap();
+
+    let chart_id = ws
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "chart")
+        .unwrap()
+        .id
+        .clone();
+
+    // Agent with workspace: w only (NO workspace: r, NO chart: w).
+    let no_read = AgentGrant::empty()
+        .with_right(ControlModule::Workspace, ControlRight::Write)
+        .with_right(ControlModule::Watchlist, ControlRight::Write);
+
+    let missing_remove = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::RemoveView {
+            id: "missing-view".to_owned(),
+        }],
+    )
+    .unwrap_err();
+    let unpermitted_remove = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::RemoveView {
+            id: chart_id.clone(),
+        }],
+    )
+    .unwrap_err();
+    let unknown_kind_remove = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::RemoveView {
+            id: "v-future".to_owned(),
+        }],
+    )
+    .unwrap_err();
+    let missing_set_live = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::SetLive {
+            id: "missing-view".to_owned(),
+            live: ViewLive::default(),
+        }],
+    )
+    .unwrap_err();
+    let unpermitted_set_live = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::SetLive {
+            id: chart_id.clone(),
+            live: ViewLive::default(),
+        }],
+    )
+    .unwrap_err();
+    let unknown_kind_set_live = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::SetLive {
+            id: "v-future".to_owned(),
+            live: ViewLive::default(),
+        }],
+    )
+    .unwrap_err();
+    let missing_group_bind = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::Bind {
+            group: Some("NO-SUCH-GROUP".to_owned()),
+            view: None,
+            instrument: None,
+        }],
+    )
+    .unwrap_err();
+    let unpermitted_group_bind = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::Bind {
+            group: Some("A".to_owned()),
+            view: None,
+            instrument: None,
+        }],
+    )
+    .unwrap_err();
+    let unknown_group_bind = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::Bind {
+            group: Some("U".to_owned()),
+            view: None,
+            instrument: None,
+        }],
+    )
+    .unwrap_err();
+    let dup_add_view = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::AddView {
+            view: plain_view(&chart_id, "watchlist", None),
+            window: "w-main".to_owned(),
+            path: vec![0],
+        }],
+    )
+    .unwrap_err();
+    let missing_window_arrange = check_apply_rights(
+        &no_read,
+        &ws,
+        &[WorkspaceOp::Arrange {
+            window: "no-such-window".to_owned(),
+            arrangement: ArrangementNode::empty_tabs(),
+        }],
+    )
+    .unwrap_err();
+
+    let all_no_read = [
+        &missing_remove,
+        &unpermitted_remove,
+        &unknown_kind_remove,
+        &missing_set_live,
+        &unpermitted_set_live,
+        &unknown_kind_set_live,
+        &missing_group_bind,
+        &unpermitted_group_bind,
+        &unknown_group_bind,
+        &dup_add_view,
+        &missing_window_arrange,
+    ];
+    for err in all_no_read {
+        assert_eq!(
+            err, &missing_remove,
+            "all workspace-content-dependent refusals without workspace:r must match"
+        );
+        assert!(matches!(err, ApplyCheckError::Forbidden(_)));
+    }
+    let text = missing_remove.to_string();
+    for forbidden_substr in [
+        "missing-view",
+        chart_id.as_str(),
+        "v-future",
+        "dom",
+        "chart",
+        "watchlist",
+        "workspace",
+        "NO-SUCH-GROUP",
+        "no-such-window",
+    ] {
+        assert!(
+            !text.contains(forbidden_substr),
+            "opaque refusal {text:?} must not mention {forbidden_substr:?}"
+        );
+    }
+
+    // With workspace:r, the distinct detailed answers stay.
+    let with_read = no_read.with_right(ControlModule::Workspace, ControlRight::Read);
+    assert!(matches!(
+        check_apply_rights(
+            &with_read,
+            &ws,
+            &[WorkspaceOp::RemoveView {
+                id: "missing-view".to_owned(),
+            }]
+        ),
+        Err(ApplyCheckError::Invalid(_))
+    ));
+    assert_eq!(
+        check_apply_rights(
+            &with_read,
+            &ws,
+            &[WorkspaceOp::RemoveView {
+                id: chart_id.clone(),
+            }]
+        ),
+        Err(ApplyCheckError::Forbidden(ApplyForbidden::MissingRights(
+            vec![req(ControlModule::Chart, ControlRight::Write)]
+        )))
+    );
+    assert_eq!(
+        check_apply_rights(
+            &with_read,
+            &ws,
+            &[WorkspaceOp::RemoveView {
+                id: "v-future".to_owned(),
+            }]
+        ),
+        Err(ApplyCheckError::Forbidden(ApplyForbidden::UnknownViewKind(
+            "dom".to_owned()
+        )))
+    );
+}
+
 // ============================================================================
 // 3. AgentName & Default paths (platform-independent)
 // ============================================================================
@@ -685,6 +970,59 @@ fn record_path_and_entry_types_cannot_carry_arbitrary_secrets() {
         );
         assert_eq!(RecordPath::parse(bad).to_string(), "<unknown>");
     }
+
+    // Rule 1: any run of 64+ hex characters (after percent-decoding, any case) collapses to <unknown>.
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let token_upper = token.to_ascii_uppercase();
+    let token_pct = format!("%30%31{}%65%66", &token[2..62]);
+    let token_pct_upper = format!("%30%31{}%45%46", &token_upper[2..62]);
+    for leaky in [
+        format!("client:/views/{token}"),
+        format!("workspaces:/alice/{token}"),
+        format!("workspaces:/{token}/main"),
+        format!("workspaces:/alice/prefix-{token}-suffix"),
+        format!("workspaces:/alice/{token_upper}"),
+        format!("workspaces:/alice/pre_{token_upper}_post"),
+        format!("workspaces:/alice/{token_pct}"),
+        format!("workspaces:/alice/pre-{token_pct_upper}-post"),
+    ] {
+        assert_eq!(
+            RecordPath::parse(&leaky),
+            RecordPath::unknown(),
+            "leaky path {leaky:?} must collapse to <unknown>"
+        );
+    }
+    assert_eq!(RecordPath::client_view(token), None);
+    assert_eq!(RecordPath::workspace("alice", token), None);
+    assert_eq!(RecordPath::workspace("alice", &token_pct), None);
+
+    // Rule 2: user and workspace segments accept up to 512 characters (bounded total length),
+    // while rule 1 still rejects 64+ hex runs inside them.
+    let encoded_ws_100 = "my%20workspace%20".repeat(6); // 102 chars
+    assert!(encoded_ws_100.len() > 64 && encoded_ws_100.len() <= 512);
+    let p_100 = format!("workspaces:/alice/{encoded_ws_100}");
+    assert_eq!(RecordPath::parse(&p_100).to_string(), p_100);
+
+    let seg_512 = "w".repeat(512);
+    let user_512 = "u".repeat(512);
+    let p_512 = format!("workspaces:/{user_512}/{seg_512}");
+    assert_eq!(RecordPath::parse(&p_512).to_string(), p_512);
+
+    let seg_513 = "w".repeat(513);
+    assert_eq!(
+        RecordPath::parse(&format!("workspaces:/alice/{seg_513}")),
+        RecordPath::unknown()
+    );
+    assert_eq!(
+        RecordPath::parse(&format!("workspaces:/{seg_513}/main")),
+        RecordPath::unknown()
+    );
+    let long_with_token = format!("{}-{token}-{}", "w".repeat(100), "z".repeat(100));
+    assert!(long_with_token.len() <= 512);
+    assert_eq!(
+        RecordPath::parse(&format!("workspaces:/alice/{long_with_token}")),
+        RecordPath::unknown()
+    );
 
     // Round-trip a RecordEntry through JSON to verify all required fields.
     let agent = AgentName::parse("helper").unwrap();
@@ -866,6 +1204,61 @@ mod unix_tests {
         assert_eq!(s5.authenticate(token_helper.as_str()), None);
         assert_eq!(s5.authenticate(token_watcher.as_str()), Some(&watcher));
         assert_eq!(mode_of(&path), 0o600);
+    }
+
+    #[test]
+    fn settings_opaque_agent_token_digest_distinguishes_readded_agent_and_keeps_rights_edits_equal()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tickbrew").join("control.json");
+        let store = ControlSettingsFile::new(&path);
+        let helper = AgentName::parse("helper").unwrap();
+        let other = AgentName::parse("other").unwrap();
+
+        let tok1 = store.add_agent(&helper).unwrap();
+        let raw1: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let digest1_hex = raw1["agents"]["helper"]["token_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let SettingsLoad::Loaded(s1) = store.load().unwrap().load else {
+            panic!("expected loaded");
+        };
+        let d1 = s1.agent_token_digest(&helper).unwrap().clone();
+        assert_eq!(s1.agent_token_digest(&other), None);
+
+        // Debug must never reveal the token or its digest.
+        let dbg = format!("{d1:?}");
+        assert!(!dbg.contains(tok1.as_str()));
+        assert!(!dbg.contains(&digest1_hex));
+
+        // Changing rights keeps the opaque credential equal.
+        store
+            .set_module_rights(&helper, ControlModule::Chart, ControlRights::READ)
+            .unwrap();
+        let SettingsLoad::Loaded(s2) = store.load().unwrap().load else {
+            panic!("expected loaded");
+        };
+        let d2 = s2.agent_token_digest(&helper).unwrap().clone();
+        assert_eq!(d1, d2);
+
+        store.revoke(&helper, None).unwrap();
+        let SettingsLoad::Loaded(s3) = store.load().unwrap().load else {
+            panic!("expected loaded");
+        };
+        let d3 = s3.agent_token_digest(&helper).unwrap().clone();
+        assert_eq!(d1, d3);
+
+        // Remove and re-add under the same name -> opaque credential differs.
+        store.remove_agent(&helper).unwrap();
+        let tok2 = store.add_agent(&helper).unwrap();
+        assert_ne!(tok1.as_str(), tok2.as_str());
+        let SettingsLoad::Loaded(s4) = store.load().unwrap().load else {
+            panic!("expected loaded");
+        };
+        let d4 = s4.agent_token_digest(&helper).unwrap().clone();
+        assert_ne!(d1, d4);
     }
 
     #[test]
@@ -1288,18 +1681,18 @@ mod unix_tests {
         let token = store.add_agent(&alpha).unwrap();
         let before = fs::read(&path).unwrap();
 
-        // Adding duplicate agent fails and leaves file untouched.
-        assert!(matches!(
-            store.add_agent(&alpha),
-            Err(SettingsError::AgentAlreadyExists(_))
-        ));
+        // Adding duplicate agent fails and leaves file untouched, with human-readable agent name.
+        let dup_err = store.add_agent(&alpha).unwrap_err();
+        assert!(matches!(dup_err, SettingsError::AgentAlreadyExists(_)));
+        assert_eq!(dup_err.to_string(), "agent \"alpha\" already exists");
+        assert!(!dup_err.to_string().contains("AgentName"));
         assert_eq!(fs::read(&path).unwrap(), before);
 
         // Removing / granting / revoking missing agent fails and leaves file untouched.
-        assert!(matches!(
-            store.remove_agent(&beta),
-            Err(SettingsError::AgentNotFound(_))
-        ));
+        let missing_err = store.remove_agent(&beta).unwrap_err();
+        assert!(matches!(missing_err, SettingsError::AgentNotFound(_)));
+        assert_eq!(missing_err.to_string(), "agent \"beta\" does not exist");
+        assert!(!missing_err.to_string().contains("AgentName"));
         assert!(matches!(
             store.set_module_rights(&beta, ControlModule::Chart, ControlRights::READ),
             Err(SettingsError::AgentNotFound(_))
@@ -1331,13 +1724,29 @@ mod unix_tests {
         ));
         assert_eq!(fs::read(&path).unwrap(), broken);
 
-        // Restore valid file, then make directory read-only so temp file creation fails -> old file intact.
+        // Restore valid file, then force write failures that do not rely on directory write
+        // permissions (which root bypasses):
+        // 1) A lock file with wide mode fails before touching control.json.
         write_mode_600(&path, &before);
-        fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+        let lock_path = dir.join("control.json.lock");
+        fs::set_permissions(&lock_path, Permissions::from_mode(0o644)).unwrap();
         let err = store.add_agent(&beta);
-        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
-        assert!(err.is_err());
+        fs::set_permissions(&lock_path, Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(err, Err(SettingsError::Invalid(_))));
         assert_eq!(fs::read(&path).unwrap(), before);
+
+        // 2) An atomic temp-file creation failure (ENAMETOOLONG on `.uuid.tmp`, fails even as root)
+        //    leaves the existing settings file completely intact.
+        let long_path = dir.join("s".repeat(240));
+        write_mode_600(&long_path, &before);
+        let long_store = ControlSettingsFile::new(&long_path);
+        let long_err = long_store.add_agent(&beta);
+        assert!(matches!(long_err, Err(SettingsError::Io(_))));
+        assert_eq!(fs::read(&long_path).unwrap(), before);
+        let SettingsLoad::Loaded(long_loaded) = long_store.load().unwrap().load else {
+            panic!("old long-named file must remain valid");
+        };
+        assert_eq!(long_loaded.authenticate(token.as_str()), Some(&alpha));
 
         let SettingsLoad::Loaded(loaded) = store.load().unwrap().load else {
             panic!("old file must remain valid");
@@ -1493,14 +1902,194 @@ mod unix_tests {
             ControlRecord::new(bad_dir.join("control.jsonl")).append(&after_cut),
             Err(RecordError::Invalid(_))
         ));
+
+        // Paths carrying a 64-hex token (alone, embedded, uppercase, or partially percent-encoded)
+        // collapse to <unknown> and never appear in the record file.
+        let secret_path = tmp.path().join("state").join("secret-check.jsonl");
+        let secret_rec = ControlRecord::new(&secret_path);
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let token_upper = token.to_ascii_uppercase();
+        let token_pct = format!("%30%31{}%65%66", &token[2..62]);
+        for raw_path in [
+            format!("workspaces:/alice/{token}"),
+            format!("workspaces:/alice/pre-{token}-post"),
+            format!("workspaces:/alice/{token_upper}"),
+            format!("workspaces:/alice/{token_pct}"),
+            format!("client:/views/{token}"),
+        ] {
+            let entry = RecordEntry::refusal(
+                200,
+                pid,
+                Some(agent.clone()),
+                Some(RecordPath::parse(&raw_path)),
+                RecordOperation::Read,
+                vec![],
+                RecordResult::Forbidden,
+            );
+            secret_rec.append(&entry).unwrap();
+        }
+        let secret_file = fs::read_to_string(&secret_path).unwrap();
+        assert!(!secret_file.contains(token));
+        assert!(!secret_file.contains(&token_upper));
+        assert!(!secret_file.contains(&token_pct));
+        assert!(!secret_file.contains(&token[2..62]));
+        assert_eq!(secret_file.lines().count(), 5);
+        for line in secret_file.lines() {
+            let parsed: RecordEntry = serde_json::from_str(line).unwrap();
+            assert_eq!(parsed.path, Some(RecordPath::unknown()));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lock_has_blocked_flock_waiter(lock_path: &std::path::Path, pid: u32) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(meta) = fs::metadata(lock_path) else {
+            return false;
+        };
+        let dev = meta.dev();
+        let expected_maj = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let expected_min = (dev & 0xff) | ((dev >> 12) & !0xff);
+        let expected_ino = meta.ino();
+        let Ok(locks) = fs::read_to_string("/proc/locks") else {
+            return false;
+        };
+        let pid_str = pid.to_string();
+        locks.lines().any(|line| {
+            let mut parts = line.split_whitespace();
+            let Some(_ordinal) = parts.next() else {
+                return false;
+            };
+            let Some(arrow) = parts.next() else {
+                return false;
+            };
+            let Some(kind) = parts.next() else {
+                return false;
+            };
+            let Some(_mode) = parts.next() else {
+                return false;
+            };
+            let Some(_access) = parts.next() else {
+                return false;
+            };
+            let Some(waiter_pid) = parts.next() else {
+                return false;
+            };
+            let Some(dev_ino) = parts.next() else {
+                return false;
+            };
+            if arrow != "->" || kind != "FLOCK" || waiter_pid != pid_str {
+                return false;
+            }
+            let mut id_parts = dev_ino.split(':');
+            let (Some(maj_s), Some(min_s), Some(ino_s), None) = (
+                id_parts.next(),
+                id_parts.next(),
+                id_parts.next(),
+                id_parts.next(),
+            ) else {
+                return false;
+            };
+            let Ok(maj) = u64::from_str_radix(maj_s, 16) else {
+                return false;
+            };
+            let Ok(min) = u64::from_str_radix(min_s, 16) else {
+                return false;
+            };
+            let Ok(ino) = ino_s.parse::<u64>() else {
+                return false;
+            };
+            maj == expected_maj && min == expected_min && ino == expected_ino
+        })
     }
 
     #[test]
     fn record_concurrent_two_writers_produce_only_whole_lines() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("state").join("control.jsonl");
-        let barrier = Arc::new(Barrier::new(2));
+        let rec = ControlRecord::new(&path);
+        let agent = AgentName::parse("writer-0").unwrap();
 
+        // First prove the lock deterministically: hold control.jsonl.lock from the test,
+        // verify append waits on the lock without writing, then release and see the whole line.
+        let first = RecordEntry::dispatched(
+            900,
+            10,
+            agent.clone(),
+            RecordPath::workspace("alice", "main").unwrap(),
+            RecordOperation::Apply,
+            vec![req(ControlModule::Workspace, ControlRight::Write)],
+        );
+        rec.append(&first).unwrap();
+
+        let lock_path = path.with_file_name("control.jsonl.lock");
+        let held_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        held_lock.lock().unwrap();
+
+        let second = RecordEntry::outcome(
+            901,
+            11,
+            AgentName::parse("writer-1").unwrap(),
+            RecordPath::workspace("alice", "main").unwrap(),
+            RecordOperation::Apply,
+            vec![req(ControlModule::Workspace, ControlRight::Write)],
+            RecordResult::Ok,
+        );
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter_path = path.clone();
+        let waiter_entry = second.clone();
+        let waiter = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            ControlRecord::new(waiter_path)
+                .append(&waiter_entry)
+                .unwrap();
+            done_tx.send(()).unwrap();
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !lock_has_blocked_flock_waiter(&lock_path, std::process::id()) {
+                assert!(
+                    Instant::now() < deadline,
+                    "append never blocked waiting on control.jsonl.lock"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // While lock is held, append must still be waiting and only the first line exists.
+        assert!(done_rx.try_recv().is_err());
+        let while_locked = fs::read_to_string(&path).unwrap();
+        assert_eq!(while_locked.lines().count(), 1);
+
+        // Release the lock and confirm append finishes and writes the whole second line.
+        drop(held_lock);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+
+        let after_unlock = fs::read_to_string(&path).unwrap();
+        let initial_lines: Vec<RecordEntry> = after_unlock
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(initial_lines, vec![first, second]);
+
+        // Also run two concurrent writers to verify 60 additional lines are all whole JSON.
+        let barrier = Arc::new(Barrier::new(2));
         let mut handles = Vec::new();
         for w in 0..2_u32 {
             let p = path.clone();
@@ -1542,10 +2131,10 @@ mod unix_tests {
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.ends_with('\n'));
         let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines.len(), 60);
+        assert_eq!(lines.len(), 62);
         let mut count_0 = 0usize;
         let mut count_1 = 0usize;
-        for line in lines {
+        for line in &lines[2..] {
             let parsed: RecordEntry =
                 serde_json::from_str(line).expect("every concurrent line must be whole valid JSON");
             assert!(matches!(
