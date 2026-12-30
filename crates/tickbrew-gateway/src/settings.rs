@@ -187,16 +187,8 @@ impl SettingsBook {
                 let error = match code {
                     "unknown_account" => ApiError::not_found(message),
                     "invalid_state" => ApiError::conflict(message),
-                    "expired" => ApiError {
-                        status: StatusCode::CONFLICT,
-                        code: "expired",
-                        message: message.into(),
-                    },
-                    "settings_not_saved" => ApiError {
-                        status: StatusCode::INTERNAL_SERVER_ERROR,
-                        code: "settings_not_saved",
-                        message: message.into(),
-                    },
+                    "expired" => ApiError::expired(message),
+                    "settings_not_saved" => ApiError::settings_not_saved(message),
                     _ => ApiError::invalid(message),
                 };
                 self.complete(id, Err(error))

@@ -12,6 +12,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    pub started_at: Option<u64>,
 }
 
 impl ApiError {
@@ -20,6 +21,7 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            started_at: None,
         }
     }
 
@@ -35,6 +37,15 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
     }
 
+    pub fn not_received(message: impl Into<String>, started_at: Option<u64>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: "not_received",
+            message: message.into(),
+            started_at,
+        }
+    }
+
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid", message)
     }
@@ -45,6 +56,18 @@ impl ApiError {
 
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "conflict", message)
+    }
+
+    pub fn expired(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "expired", message)
+    }
+
+    pub fn settings_not_saved(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "settings_not_saved",
+            message,
+        )
     }
 
     pub fn engine_unavailable(message: impl Into<String>) -> Self {
@@ -66,10 +89,14 @@ impl std::error::Error for ApiError {}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(json!({"error": {"code": self.code, "message": self.message}})),
-        )
-            .into_response()
+        let mut error = serde_json::Map::new();
+        error.insert("code".into(), json!(self.code));
+        error.insert("message".into(), json!(self.message));
+        if self.code == "not_received"
+            && let Some(started_at) = self.started_at
+        {
+            error.insert("started_at".into(), json!(started_at));
+        }
+        (self.status, Json(json!({"error": error}))).into_response()
     }
 }

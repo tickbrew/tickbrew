@@ -18,7 +18,7 @@ use crate::{
     directory::{DirAccount, Directory},
     error::ApiError,
     external_orders::{CancelDispatched, ExternalOrderBook},
-    link::EngineLink,
+    link::{EngineLink, ReadQueryError, ReadQueryOutcome},
     market::Market,
     module::{Caller, ExecReply, Module, Op, WatchSource},
     names::{adapter_name, decode_segment, encode_segment},
@@ -947,10 +947,85 @@ impl Module for Adapter {
                 json!({"positions": self.positions.positions_of(&account.key)}),
             )),
             Below::Position(_) => Err(ApiError::not_found("not readable")),
-            Below::Order(order_id) => match self.orders.order_of_account(&account.key, &order_id) {
-                Some(order) => Ok(json!({"order": order})),
-                None => Err(ApiError::not_found(format!("unknown order {order_id}"))),
-            },
+            Below::Order(order_id) => {
+                if let Some(order) = self.orders.order_of_account(&account.key, &order_id) {
+                    return Ok(json!({"order": order}));
+                }
+                if !tickbrew_proto::is_order_command_id(&order_id)
+                    || self
+                        .orders
+                        .is_known_other_account_or_non_order(&account.key, &order_id)
+                {
+                    return Err(ApiError::not_found(format!("unknown order {order_id}")));
+                }
+                match self
+                    .engine
+                    .query_order(
+                        account.wire_id.clone(),
+                        account.key.clone(),
+                        order_id.clone(),
+                        account.is_simulated(),
+                    )
+                    .await
+                {
+                    Ok(ReadQueryOutcome::AlreadyInBook) => {
+                        match self.orders.order_of_account(&account.key, &order_id) {
+                            Some(order) => Ok(json!({"order": order})),
+                            None => Err(ApiError::not_found(format!("unknown order {order_id}"))),
+                        }
+                    }
+                    Ok(ReadQueryOutcome::CommandStatus {
+                        command_id,
+                        state,
+                        code,
+                        message,
+                        started_at,
+                    }) => {
+                        if let Some(order) = self.orders.order_of_account(&account.key, &order_id) {
+                            return Ok(json!({"order": order}));
+                        }
+                        match state {
+                            tickbrew_proto::CommandState::Refused => {
+                                let mut cmd = serde_json::Map::new();
+                                cmd.insert("command_id".into(), json!(command_id));
+                                cmd.insert("state".into(), json!("refused"));
+                                if let Some(code) = code {
+                                    cmd.insert("code".into(), json!(code));
+                                }
+                                if let Some(message) = message {
+                                    cmd.insert("message".into(), json!(message));
+                                }
+                                Ok(json!({"command": cmd}))
+                            }
+                            tickbrew_proto::CommandState::InProgress => Ok(json!({
+                                "command": {
+                                    "command_id": command_id,
+                                    "state": "in_progress",
+                                }
+                            })),
+                            tickbrew_proto::CommandState::NotReceived => {
+                                Err(ApiError::not_received(
+                                    format!("command {order_id} was not received by the engine"),
+                                    started_at,
+                                ))
+                            }
+                            tickbrew_proto::CommandState::Done => {
+                                Err(ApiError::not_found(format!("unknown order {order_id}")))
+                            }
+                        }
+                    }
+                    Ok(ReadQueryOutcome::NotAnOrder | ReadQueryOutcome::WrongAccount) => {
+                        Err(ApiError::not_found(format!("unknown order {order_id}")))
+                    }
+                    Err(ReadQueryError::LinkUnavailable) => Err(link_down()),
+                    Err(ReadQueryError::TooManyQueries) => Err(ApiError::engine_unavailable(
+                        "too many order queries in flight",
+                    )),
+                    Err(ReadQueryError::Timeout) => {
+                        Err(ApiError::engine_unavailable("no answer from the engine"))
+                    }
+                }
+            }
             Below::Instruments => Ok(json!({
                 "instruments": account
                     .instruments

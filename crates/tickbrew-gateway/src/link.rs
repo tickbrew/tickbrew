@@ -4,7 +4,7 @@
 //! NautilusTrader (through the engine) is the only authority; a lost link makes orders `unknown`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
@@ -59,8 +59,11 @@ impl Default for LinkTiming {
     }
 }
 
-/// How long `asking` holds ordinary commands and `<account>/link` while waiting for `command_status`.
+/// How long `asking` and on-demand order reads wait for `command_status`.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum number of unanswered on-demand read queries allowed in flight on the engine link.
+pub const MAX_READ_QUERIES: usize = 64;
 
 /// Lifecycle state of the Gateway's link to the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +80,8 @@ pub struct LinkStatus {
     pub state: EngineLinkState,
     /// `run_id` of the latest matching `hello`, kept across losses.
     pub run_id: Option<String>,
+    /// `started_at` of the latest matching `hello`, if reported.
+    pub started_at: Option<u64>,
     /// Monotonic connection number, incremented each time a matching `hello` begins replay.
     pub(crate) conn_id: u64,
 }
@@ -86,6 +91,7 @@ impl Default for LinkStatus {
         Self {
             state: EngineLinkState::Lost,
             run_id: None,
+            started_at: None,
             conn_id: 0,
         }
     }
@@ -95,8 +101,40 @@ impl Default for LinkStatus {
 #[derive(Debug, Clone)]
 pub struct EngineInfo {
     pub run_id: String,
+    pub started_at: Option<u64>,
     pub accounts: Vec<AccountInfo>,
     pub instruments: Vec<InstrumentInfo>,
+}
+
+/// Outcome of an on-demand `query_command` issued by `read` of `<account>/orders/<command_id>`.
+#[derive(Debug, Clone)]
+pub(crate) enum ReadQueryOutcome {
+    AlreadyInBook,
+    CommandStatus {
+        command_id: String,
+        state: tickbrew_proto::CommandState,
+        code: Option<ErrorCode>,
+        message: Option<String>,
+        started_at: Option<u64>,
+    },
+    NotAnOrder,
+    WrongAccount,
+}
+
+/// Why an on-demand `query_command` did not yield an engine answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadQueryError {
+    LinkUnavailable,
+    TooManyQueries,
+    Timeout,
+}
+
+struct ReadQueryRequest {
+    command_id: String,
+    account_wire: String,
+    account_key: String,
+    is_simulated: bool,
+    reply: oneshot::Sender<Result<ReadQueryOutcome, ReadQueryError>>,
 }
 
 /// Owns the lifetime of the link owner task: dropping it stops the owner and any active link tasks.
@@ -117,6 +155,8 @@ struct LinkSender {
     /// `true` once the link is `Live` (ordinary commands accepted); `false` during `Asking` (only
     /// `panic_close` and link-internal queries are allowed).
     live: bool,
+    /// Channel to the link owner for on-demand `query_command` reads while `Live`.
+    read_queries: Option<mpsc::UnboundedSender<ReadQueryRequest>>,
 }
 
 /// Write side and observable state of the link. Starts detached (`EngineLinkState::Lost`) until the
@@ -175,6 +215,11 @@ impl EngineLink {
         self.status.borrow().run_id.clone()
     }
 
+    /// `started_at` of the latest matching `hello`, if reported.
+    pub fn started_at(&self) -> Option<u64> {
+        self.status.borrow().started_at
+    }
+
     /// Subscribes to transitions of the link state.
     pub fn subscribe_status(&self) -> watch::Receiver<LinkStatus> {
         self.status.subscribe()
@@ -190,18 +235,23 @@ impl EngineLink {
         self.gate.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn set_replaying(&self, run_id: String) {
+    fn set_replaying(&self, run_id: String, started_at: Option<u64>) {
         let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
         self.status.send_modify(|s| {
             s.state = EngineLinkState::Replaying;
             s.run_id = Some(run_id);
+            s.started_at = started_at;
             s.conn_id += 1;
         });
     }
 
     fn attach_asking_tx(&self, tx: mpsc::UnboundedSender<String>) {
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(LinkSender { tx, live: false });
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(LinkSender {
+            tx,
+            live: false,
+            read_queries: None,
+        });
     }
 
     fn publish_asking(&self) {
@@ -210,8 +260,16 @@ impl EngineLink {
         });
     }
 
-    fn attach_tx(&self, tx: mpsc::UnboundedSender<String>) {
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(LinkSender { tx, live: true });
+    fn attach_tx(
+        &self,
+        tx: mpsc::UnboundedSender<String>,
+        read_queries: Option<mpsc::UnboundedSender<ReadQueryRequest>>,
+    ) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(LinkSender {
+            tx,
+            live: true,
+            read_queries,
+        });
     }
 
     fn publish_live(&self) {
@@ -222,7 +280,7 @@ impl EngineLink {
 
     #[cfg(test)]
     fn set_live(&self, tx: mpsc::UnboundedSender<String>) {
-        self.attach_tx(tx);
+        self.attach_tx(tx, None);
         self.publish_live();
     }
 
@@ -248,14 +306,14 @@ impl EngineLink {
     #[cfg(test)]
     pub(crate) fn attach_for_test(&self) -> mpsc::UnboundedReceiver<String> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.set_replaying("00000000-0000-4000-8000-000000000000".into());
+        self.set_replaying("00000000-0000-4000-8000-000000000000".into(), None);
         self.set_live(tx);
         rx
     }
 
     #[cfg(test)]
     pub(crate) fn set_replaying_for_test(&self) {
-        self.set_replaying("00000000-0000-4000-8000-000000000000".into());
+        self.set_replaying("00000000-0000-4000-8000-000000000000".into(), None);
     }
 
     #[cfg(test)]
@@ -306,6 +364,40 @@ impl EngineLink {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|sender| sender.tx.send(line).is_ok())
+    }
+
+    /// Asks the live engine about `command_id` on `account_wire` and waits at most [`QUERY_TIMEOUT`]
+    /// for its complete answer. Reuses the link owner's `PendingAnswer` buffer and application.
+    pub(crate) async fn query_order(
+        &self,
+        account_wire: String,
+        account_key: String,
+        command_id: String,
+        is_simulated: bool,
+    ) -> Result<ReadQueryOutcome, ReadQueryError> {
+        let read_queries = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|s| s.live)
+                .and_then(|s| s.read_queries.clone())
+        }
+        .ok_or(ReadQueryError::LinkUnavailable)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        read_queries
+            .send(ReadQueryRequest {
+                command_id,
+                account_wire,
+                account_key,
+                is_simulated,
+                reply: reply_tx,
+            })
+            .map_err(|_| ReadQueryError::LinkUnavailable)?;
+        match tokio::time::timeout(QUERY_TIMEOUT, reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ReadQueryError::LinkUnavailable),
+            Err(_) => Err(ReadQueryError::Timeout),
+        }
     }
 }
 
@@ -362,18 +454,18 @@ enum NextLine {
 async fn next_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
-    idle: Duration,
+    idle_deadline: tokio::time::Instant,
     write_failed: &Notify,
     drain_until: &mut Option<tokio::time::Instant>,
 ) -> NextLine {
-    use tokio::time::{Instant, timeout, timeout_at};
+    use tokio::time::{Instant, timeout_at};
     let read = read_line_into(reader, buf);
     tokio::pin!(read);
     if drain_until.is_none() {
         tokio::select! {
             biased;
             () = write_failed.notified() => *drain_until = Some(Instant::now() + DRAIN_LIMIT),
-            line = timeout(idle, &mut read) => {
+            line = timeout_at(idle_deadline, &mut read) => {
                 return match line {
                     Err(_) => NextLine::IdleTimeout,
                     Ok(Ok(Line::Text(text))) => NextLine::Text(text),
@@ -496,11 +588,13 @@ fn hello_without_run_id(text: &str) -> Option<EngineInfo> {
     obj.remove("v");
     match serde_json::from_value::<EngineMessage>(value).ok()? {
         EngineMessage::Hello {
+            started_at,
             accounts,
             instruments,
             ..
         } => Some(EngineInfo {
             run_id: String::new(),
+            started_at,
             accounts,
             instruments,
         }),
@@ -520,11 +614,13 @@ fn parse_hello_attempt(
     match decode_engine(&line) {
         Ok(EngineMessage::Hello {
             run_id,
+            started_at,
             accounts,
             instruments,
             ..
         }) => Ok(EngineInfo {
             run_id,
+            started_at,
             accounts,
             instruments,
         }),
@@ -657,8 +753,13 @@ fn spawn_pinger(tx: mpsc::UnboundedSender<String>, ping_interval: Duration) -> J
 /// Buffered lines for one `query_command` on the current connection until `command_status` arrives.
 struct PendingAnswer {
     command_id: String,
+    expected_account: String,
     is_simulated: bool,
+    from_read: bool,
+    started_at: Option<u64>,
+    wrong_account: bool,
     answer_started: bool,
+    waiters: Vec<oneshot::Sender<Result<ReadQueryOutcome, ReadQueryError>>>,
     /// `netting_plan`, `conversion`, or `netting_status` lines seen before any `order_snapshot`
     /// or `command_status`. Because `answer_query` emits an answer uninterrupted, any other line
     /// arriving before `command_status` proves these were live events to apply in arrival order.
@@ -672,11 +773,21 @@ struct PendingAnswer {
 }
 
 impl PendingAnswer {
-    fn new(command_id: String, is_simulated: bool) -> Self {
+    fn new(
+        command_id: String,
+        expected_account: String,
+        is_simulated: bool,
+        started_at: Option<u64>,
+    ) -> Self {
         Self {
             command_id,
+            expected_account,
             is_simulated,
+            from_read: false,
+            started_at,
+            wrong_account: false,
             answer_started: false,
+            waiters: Vec::new(),
             speculative: Vec::new(),
             plans: Vec::new(),
             conversions: Vec::new(),
@@ -685,6 +796,36 @@ impl PendingAnswer {
             netting_statuses: Vec::new(),
             live_during: Vec::new(),
         }
+    }
+
+    fn new_read(
+        command_id: String,
+        expected_account: String,
+        is_simulated: bool,
+        started_at: Option<u64>,
+    ) -> Self {
+        Self {
+            from_read: true,
+            ..Self::new(command_id, expected_account, is_simulated, started_at)
+        }
+    }
+
+    fn notify_waiters(&mut self, outcome: ReadQueryOutcome) {
+        for tx in self.waiters.drain(..) {
+            let _ = tx.send(Ok(outcome.clone()));
+        }
+    }
+}
+
+fn msg_account(msg: &EngineMessage) -> Option<&str> {
+    match msg {
+        EngineMessage::NettingPlan { account, .. }
+        | EngineMessage::Conversion { account, .. }
+        | EngineMessage::OrderSnapshot { account, .. }
+        | EngineMessage::NettingStatus { account, .. }
+        | EngineMessage::CommandStatus { account, .. }
+        | EngineMessage::OrderEvent { account, .. } => Some(account.as_str()),
+        _ => None,
     }
 }
 
@@ -732,6 +873,10 @@ fn flush_other_speculative(
 
 fn promote_speculative(pending: &mut PendingAnswer) {
     for msg in std::mem::take(&mut pending.speculative) {
+        if msg_account(&msg) != Some(pending.expected_account.as_str()) {
+            pending.wrong_account = true;
+            continue;
+        }
         match msg {
             EngineMessage::NettingPlan { .. } => pending.plans.push(msg),
             EngineMessage::Conversion { .. } => pending.conversions.push(msg),
@@ -863,7 +1008,7 @@ fn snapshot_target_key(
 enum LineOutcome {
     Other,
     ReplayDone,
-    QueryAnswered,
+    QueryAnswered(String),
 }
 
 /// Applies one decoded engine line to the books; buffers `query_command` answer lines until
@@ -1044,11 +1189,19 @@ fn apply_engine_line(
         }
         Ok(msg @ EngineMessage::NettingPlan { .. }) => {
             if !replaying
-                && let EngineMessage::NettingPlan { ref command_id, .. } = msg
+                && let EngineMessage::NettingPlan {
+                    ref command_id,
+                    ref account,
+                    ..
+                } = msg
                 && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
             {
                 if pending.answer_started {
-                    pending.plans.push(msg);
+                    if account == &pending.expected_account {
+                        pending.plans.push(msg);
+                    } else {
+                        pending.wrong_account = true;
+                    }
                 } else {
                     pending.speculative.push(msg);
                 }
@@ -1058,11 +1211,19 @@ fn apply_engine_line(
         }
         Ok(msg @ EngineMessage::NettingStatus { .. }) => {
             if !replaying
-                && let EngineMessage::NettingStatus { ref command_id, .. } = msg
+                && let EngineMessage::NettingStatus {
+                    ref command_id,
+                    ref account,
+                    ..
+                } = msg
                 && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
             {
                 if pending.answer_started {
-                    pending.netting_statuses.push(msg);
+                    if account == &pending.expected_account {
+                        pending.netting_statuses.push(msg);
+                    } else {
+                        pending.wrong_account = true;
+                    }
                 } else {
                     pending.speculative.push(msg);
                 }
@@ -1076,13 +1237,21 @@ fn apply_engine_line(
         Ok(msg @ EngineMessage::OrderSnapshot { .. }) => {
             let reported = snapshot_reported_order(directory, &msg);
             if !replaying
-                && let EngineMessage::OrderSnapshot { ref command_id, .. } = msg
+                && let EngineMessage::OrderSnapshot {
+                    ref command_id,
+                    ref account,
+                    ..
+                } = msg
                 && let Some(target_key) = snapshot_target_key(outstanding, command_id)
                 && let Some(pending) = outstanding.get_mut(&target_key)
             {
                 promote_speculative(pending);
                 pending.answer_started = true;
-                pending.snapshots.push((msg, reported));
+                if account == &pending.expected_account {
+                    pending.snapshots.push((msg, reported));
+                } else {
+                    pending.wrong_account = true;
+                }
                 return LineOutcome::Other;
             }
             orders.apply_engine_with_close(&msg, reported);
@@ -1090,14 +1259,20 @@ fn apply_engine_line(
         Ok(msg @ EngineMessage::OrderEvent { .. }) => {
             let close = event_reported_close(reader_link, directory, positions, &msg);
             if !replaying
-                && let EngineMessage::OrderEvent { ref command_id, .. } = msg
-                && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
+                && let EngineMessage::OrderEvent {
+                    ref command_id,
+                    ref account,
+                    ..
+                } = msg
+                && let Some(target_key) = snapshot_target_key(outstanding, command_id)
+                && let Some(pending) = outstanding.get_mut(&target_key)
+                && account == &pending.expected_account
             {
                 if pending.answer_started {
                     pending.live_during.push((msg, close));
                     return LineOutcome::Other;
                 }
-                if asking {
+                if asking || pending.from_read {
                     pending.live_before.push((msg, close));
                     return LineOutcome::Other;
                 }
@@ -1108,12 +1283,17 @@ fn apply_engine_line(
             if !replaying
                 && let EngineMessage::Conversion {
                     ref order_command_id,
+                    ref account,
                     ..
                 } = msg
                 && let Some(pending) = outstanding.get_mut(&order_command_id.to_ascii_lowercase())
             {
                 if pending.answer_started {
-                    pending.conversions.push(msg);
+                    if account == &pending.expected_account {
+                        pending.conversions.push(msg);
+                    } else {
+                        pending.wrong_account = true;
+                    }
                 } else {
                     pending.speculative.push(msg);
                 }
@@ -1128,50 +1308,98 @@ fn apply_engine_line(
         }
         Ok(EngineMessage::CommandStatus {
             command_id,
+            account,
             state,
             code,
             message,
-            ..
         }) => {
-            if !replaying
-                && let Some(mut pending) = outstanding.remove(&command_id.to_ascii_lowercase())
-            {
+            let answered_key = command_id.to_ascii_lowercase();
+            if !replaying && let Some(mut pending) = outstanding.remove(&answered_key) {
                 promote_speculative(&mut pending);
-                let qa = QueryAnswer {
-                    command_id: pending.command_id,
-                    is_simulated: pending.is_simulated,
-                    plans: pending.plans,
-                    conversions: pending.conversions,
-                    live_before: pending.live_before,
-                    snapshots: pending.snapshots,
-                    netting_statuses: pending.netting_statuses,
-                    live_during: pending.live_during,
+                if pending.wrong_account || account != pending.expected_account {
+                    for (ev, close) in pending
+                        .live_before
+                        .drain(..)
+                        .chain(pending.live_during.drain(..))
+                    {
+                        orders.apply_engine_with_close(&ev, close);
+                    }
+                    pending.notify_waiters(ReadQueryOutcome::WrongAccount);
+                    return LineOutcome::QueryAnswered(answered_key);
+                }
+                let started_at = pending.started_at;
+                let skip_book_mutation = pending.from_read
+                    && pending.snapshots.is_empty()
+                    && matches!(
+                        state,
+                        tickbrew_proto::CommandState::Refused
+                            | tickbrew_proto::CommandState::NotReceived
+                            | tickbrew_proto::CommandState::InProgress
+                    );
+                if skip_book_mutation {
+                    for (ev, close) in pending
+                        .live_before
+                        .drain(..)
+                        .chain(pending.live_during.drain(..))
+                    {
+                        orders.apply_engine_with_close(&ev, close);
+                    }
+                } else {
+                    let qa = QueryAnswer {
+                        command_id: pending.command_id.clone(),
+                        is_simulated: pending.is_simulated,
+                        from_read: pending.from_read,
+                        plans: std::mem::take(&mut pending.plans),
+                        conversions: std::mem::take(&mut pending.conversions),
+                        live_before: std::mem::take(&mut pending.live_before),
+                        snapshots: std::mem::take(&mut pending.snapshots),
+                        netting_statuses: std::mem::take(&mut pending.netting_statuses),
+                        live_during: std::mem::take(&mut pending.live_during),
+                        state,
+                        code,
+                        message: message.clone(),
+                    };
+                    for id in orders.apply_query_answer(qa) {
+                        let orders = Arc::clone(orders);
+                        schedule_deadline(order_deadline, move || {
+                            orders.deadline_expired(&id);
+                        });
+                    }
+                }
+                pending.notify_waiters(ReadQueryOutcome::CommandStatus {
+                    command_id,
                     state,
                     code,
                     message,
-                };
-                for id in orders.apply_query_answer(qa) {
-                    let orders = Arc::clone(orders);
-                    schedule_deadline(order_deadline, move || {
-                        orders.deadline_expired(&id);
-                    });
-                }
-                return LineOutcome::QueryAnswered;
+                    started_at,
+                });
+                return LineOutcome::QueryAnswered(answered_key);
             }
         }
         Ok(msg @ (EngineMessage::CommandReceived { .. } | EngineMessage::Error { .. })) => {
             if !replaying
                 && let EngineMessage::Error {
                     command_id: Some(ref command_id),
-                    code: ErrorCode::InvalidState,
+                    code,
                     ..
                 } = msg
-                && let Some(pending) = outstanding.remove(&command_id.to_ascii_lowercase())
             {
-                for (ev, close) in pending.live_before.into_iter().chain(pending.live_during) {
-                    orders.apply_engine_with_close(&ev, close);
+                let answered_key = command_id.to_ascii_lowercase();
+                let consumes = outstanding.get(&answered_key).is_some_and(|pending| {
+                    code == ErrorCode::InvalidState
+                        || (pending.from_read && code == ErrorCode::UnknownAccount)
+                });
+                if consumes && let Some(mut pending) = outstanding.remove(&answered_key) {
+                    for (ev, close) in pending
+                        .live_before
+                        .drain(..)
+                        .chain(pending.live_during.drain(..))
+                    {
+                        orders.apply_engine_with_close(&ev, close);
+                    }
+                    pending.notify_waiters(ReadQueryOutcome::NotAnOrder);
+                    return LineOutcome::QueryAnswered(answered_key);
                 }
-                return LineOutcome::QueryAnswered;
             }
             if reader_link.clx().apply_engine(&msg) {
                 return LineOutcome::Other;
@@ -1198,6 +1426,7 @@ fn apply_engine_line(
 fn transition_to_live(
     link: &EngineLink,
     tx: &mpsc::UnboundedSender<String>,
+    read_query_tx: &mpsc::UnboundedSender<ReadQueryRequest>,
     orders: &Arc<OrderBook>,
     external_orders: &Arc<ExternalOrderBook>,
     positions: &Arc<PositionBook>,
@@ -1208,7 +1437,7 @@ fn transition_to_live(
     if tx.is_closed() {
         return false;
     }
-    link.attach_tx(tx.clone());
+    link.attach_tx(tx.clone(), Some(read_query_tx.clone()));
     let current = directory.replay_done();
     for key in current {
         positions.account_link_current(&key);
@@ -1221,6 +1450,72 @@ fn transition_to_live(
         let _ = ready.send(Ok(()));
     }
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_read_query(
+    req: ReadQueryRequest,
+    tx: &mpsc::UnboundedSender<String>,
+    drain_until: Option<tokio::time::Instant>,
+    orders: &Arc<OrderBook>,
+    started_at: Option<u64>,
+    outstanding: &mut HashMap<String, PendingAnswer>,
+    deferred: &mut VecDeque<ReadQueryRequest>,
+) {
+    if drain_until.is_some() || tx.is_closed() {
+        let _ = req.reply.send(Err(ReadQueryError::LinkUnavailable));
+        return;
+    }
+    if orders
+        .order_of_account(&req.account_key, &req.command_id)
+        .is_some()
+    {
+        let _ = req.reply.send(Ok(ReadQueryOutcome::AlreadyInBook));
+        return;
+    }
+    if orders.is_known_other_account_or_non_order(&req.account_key, &req.command_id) {
+        let _ = req.reply.send(Ok(ReadQueryOutcome::NotAnOrder));
+        return;
+    }
+    let key = req.command_id.to_ascii_lowercase();
+    if let Some(pending) = outstanding.get_mut(&key) {
+        if pending.expected_account == req.account_wire {
+            pending.waiters.retain(|tx| !tx.is_closed());
+            pending.waiters.push(req.reply);
+            return;
+        }
+        let in_flight = outstanding.values().filter(|p| p.from_read).count() + deferred.len();
+        if in_flight >= MAX_READ_QUERIES {
+            let _ = req.reply.send(Err(ReadQueryError::TooManyQueries));
+            return;
+        }
+        deferred.push_back(req);
+        return;
+    }
+    let in_flight = outstanding.values().filter(|p| p.from_read).count() + deferred.len();
+    if in_flight >= MAX_READ_QUERIES {
+        let _ = req.reply.send(Err(ReadQueryError::TooManyQueries));
+        return;
+    }
+    let Ok(encoded) = encode_gateway(&GatewayMessage::QueryCommand {
+        command_id: req.command_id.clone(),
+        account: req.account_wire.clone(),
+    }) else {
+        let _ = req.reply.send(Ok(ReadQueryOutcome::NotAnOrder));
+        return;
+    };
+    if tx.send(encoded).is_err() {
+        let _ = req.reply.send(Err(ReadQueryError::LinkUnavailable));
+        return;
+    }
+    let mut pending = PendingAnswer::new_read(
+        req.command_id,
+        req.account_wire,
+        req.is_simulated,
+        started_at,
+    );
+    pending.waiters.push(req.reply);
+    outstanding.insert(key, pending);
 }
 
 /// Starts the single link owner task for the life of the Gateway (unsupervised / external engine).
@@ -1556,12 +1851,14 @@ async fn run_owner(
         for account in &info.accounts {
             name_account(&directory, &positions, &account.account);
         }
+        let started_at = info.started_at;
         orders.set_run_id(info.run_id.clone());
         positions.begin_replay(info.run_id.clone());
         external_orders.begin_replay(info.run_id.clone());
-        link.set_replaying(info.run_id);
+        link.set_replaying(info.run_id, started_at);
 
         let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let (read_query_tx, mut read_query_rx) = mpsc::unbounded_channel::<ReadQueryRequest>();
         let write_failed = Arc::new(Notify::new());
         let writer = spawn_writer(
             write_half,
@@ -1578,6 +1875,8 @@ async fn run_owner(
         let mut asking = false;
         let mut asking_deadline: Option<tokio::time::Instant> = None;
         let mut outstanding: HashMap<String, PendingAnswer> = HashMap::new();
+        let mut deferred_reads: VecDeque<ReadQueryRequest> = VecDeque::new();
+        let mut idle_deadline = tokio::time::Instant::now() + timing.idle_timeout;
         let mut saw_replay_done = false;
         let mut drain_until = None;
         let mut stopped = false;
@@ -1602,7 +1901,7 @@ async fn run_owner(
                         replay_loss_truncated = true;
                         break;
                     }
-                    line = next_line(&mut reader, &mut line_buf, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
+                    line = next_line(&mut reader, &mut line_buf, idle_deadline, &write_failed, &mut drain_until) => Some(line),
                 }
             } else if let Some(deadline) = asking_deadline {
                 tokio::select! {
@@ -1612,7 +1911,7 @@ async fn run_owner(
                         break;
                     }
                     () = tokio::time::sleep_until(deadline) => None,
-                    line = next_line(&mut reader, &mut line_buf, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
+                    line = next_line(&mut reader, &mut line_buf, idle_deadline, &write_failed, &mut drain_until) => Some(line),
                 }
             } else {
                 tokio::select! {
@@ -1621,7 +1920,19 @@ async fn run_owner(
                         stopped = true;
                         break;
                     }
-                    line = next_line(&mut reader, &mut line_buf, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
+                    line = next_line(&mut reader, &mut line_buf, idle_deadline, &write_failed, &mut drain_until) => Some(line),
+                    Some(req) = read_query_rx.recv() => {
+                        handle_read_query(
+                            req,
+                            &tx,
+                            drain_until,
+                            &orders,
+                            started_at,
+                            &mut outstanding,
+                            &mut deferred_reads,
+                        );
+                        continue;
+                    }
                 }
             };
             let Some(next) = next else {
@@ -1641,6 +1952,7 @@ async fn run_owner(
                     let _ = transition_to_live(
                         &link,
                         &tx,
+                        &read_query_tx,
                         &orders,
                         &external_orders,
                         &positions,
@@ -1651,7 +1963,10 @@ async fn run_owner(
                 continue;
             };
             let line = match next {
-                NextLine::Text(line) => line,
+                NextLine::Text(line) => {
+                    idle_deadline = tokio::time::Instant::now() + timing.idle_timeout;
+                    line
+                }
                 NextLine::Eof => {
                     replay_loss = Some(if saw_replay_done && drain_until.is_some() {
                         "writing to the engine failed; replay_done arrived while draining"
@@ -1718,6 +2033,7 @@ async fn run_owner(
                             if transition_to_live(
                                 &link,
                                 &tx,
+                                &read_query_tx,
                                 &orders,
                                 &external_orders,
                                 &positions,
@@ -1738,13 +2054,18 @@ async fn run_owner(
                                     if let Ok(encoded) =
                                         encode_gateway(&GatewayMessage::QueryCommand {
                                             command_id: cmd_id.clone(),
-                                            account: wire_id,
+                                            account: wire_id.clone(),
                                         })
                                         && tx.send(encoded).is_ok()
                                     {
                                         outstanding.insert(
                                             cmd_id.to_ascii_lowercase(),
-                                            PendingAnswer::new(cmd_id, is_simulated),
+                                            PendingAnswer::new(
+                                                cmd_id,
+                                                wire_id,
+                                                is_simulated,
+                                                started_at,
+                                            ),
                                         );
                                     }
                                 }
@@ -1757,7 +2078,30 @@ async fn run_owner(
                         }
                     }
                 }
-                LineOutcome::QueryAnswered => {
+                LineOutcome::QueryAnswered(answered_key) => {
+                    if !deferred_reads.is_empty() {
+                        let mut remaining = VecDeque::with_capacity(deferred_reads.len());
+                        let mut ready_now = Vec::new();
+                        while let Some(req) = deferred_reads.pop_front() {
+                            if req.command_id.eq_ignore_ascii_case(&answered_key) {
+                                ready_now.push(req);
+                            } else {
+                                remaining.push_back(req);
+                            }
+                        }
+                        deferred_reads = remaining;
+                        for req in ready_now {
+                            handle_read_query(
+                                req,
+                                &tx,
+                                drain_until,
+                                &orders,
+                                started_at,
+                                &mut outstanding,
+                                &mut deferred_reads,
+                            );
+                        }
+                    }
                     if asking && outstanding.is_empty() {
                         asking = false;
                         asking_deadline = None;
@@ -1765,6 +2109,7 @@ async fn run_owner(
                             let _ = transition_to_live(
                                 &link,
                                 &tx,
+                                &read_query_tx,
                                 &orders,
                                 &external_orders,
                                 &positions,
@@ -1778,8 +2123,9 @@ async fn run_owner(
             }
         }
 
-        // Drop any half-received query answer without applying it.
+        // Drop any half-received query answer without applying it, and wake any waiting readers.
         outstanding.clear();
+        deferred_reads.clear();
 
         // 5. End every task of the old link before declaring loss or starting the next connection.
         // Both books refuse before either marks anything: no command is recorded in between.
