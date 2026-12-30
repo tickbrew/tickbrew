@@ -177,6 +177,8 @@ pub struct HealthLine {
     pub pid: u32,
     pub since: u64,
     pub doing: Option<String>,
+    /// Its engine goes on without it. Absent in the line: `false`.
+    pub engine_outlives: bool,
     pub raw: String,
 }
 
@@ -217,11 +219,19 @@ pub fn parse_health_line(line: &str) -> Result<HealthLine, &'static str> {
             None => return Err("\"doing\" must be a string"),
         },
     };
+    let engine_outlives = match obj.get("engine_outlives") {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(outlives) => outlives,
+            None => return Err("\"engine_outlives\" must be a boolean"),
+        },
+    };
     Ok(HealthLine {
         state,
         pid,
         since,
         doing,
+        engine_outlives,
         raw: line.to_owned(),
     })
 }
@@ -849,6 +859,22 @@ mod tests {
             Some(rustix::io::Errno::NOLCK.raw_os_error())
         );
         assert!(format!("{error:#}").contains("locking /x/serve.lock"));
+    }
+
+    #[test]
+    fn parse_health_line_reads_engine_outlives_as_a_boolean_that_is_false_when_absent() {
+        let line = |extra: &str| {
+            parse_health_line(&format!(r#"{{"state":"ready","pid":1,"since":1{extra}}}"#))
+        };
+        assert!(!line("").unwrap().engine_outlives);
+        assert!(!line(r#","engine_outlives":false"#).unwrap().engine_outlives);
+        assert!(line(r#","engine_outlives":true"#).unwrap().engine_outlives);
+        for bad in ["1", r#""true""#, "null", "[true]"] {
+            assert!(
+                line(&format!(r#","engine_outlives":{bad}"#)).is_err(),
+                "accepted {bad}"
+            );
+        }
     }
 
     #[test]

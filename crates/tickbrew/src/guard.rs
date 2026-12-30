@@ -21,7 +21,10 @@ use std::{
 };
 
 use anyhow::anyhow;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, WaitId, WaitIdOptions, WaitOptions, kill_process, waitid, waitpid},
+};
 use tickbrew::{
     engine_supervisor::{DEFAULT_POLICY, counts_within, wait_after_end},
     health::{
@@ -29,6 +32,7 @@ use tickbrew::{
         check_existing_socket_type, default_runtime_dir, lock_file, lock_path_for, query,
         split_option,
     },
+    process::{Delivery, ForeignProcess},
 };
 
 use crate::serve::{
@@ -40,7 +44,9 @@ const USAGE: &str =
     "usage: tickbrew guard [--runtime-dir <dir>] [--health-socket <path>] [-- <arguments of serve>]
 
 Keep one `tickbrew serve` running: start it again after 1, 5 and 30 s and then every 60 s. A server that already
-answers is watched and not duplicated; one that does not answer is told and not killed.
+answers is watched and not duplicated. One that does not answer is told at 30 s; at 60 s it is killed and
+started again when its engine goes on without it, and otherwise it is not killed. As the first process of a
+container it collects the ended processes that it did not start.
 
 options:
   --runtime-dir <dir>     runtime directory, passed to serve (default $XDG_RUNTIME_DIR/tickbrew or
@@ -52,7 +58,8 @@ The arguments after `--` go to serve (see `tickbrew serve --help`), except the t
 
 exit codes:
   0 asked to stop, or the server ended with 0
-  1 another guard watches the health socket, or the server did not end in time and is left running
+  1 another guard watches the health socket, the server did not end in time and is left running, or a stop may
+    have left an engine (`tickbrew engine-stop` ends it)
   2 the server, or the guard, cannot work until a person changes something";
 
 /// The options of `serve` whose value is the next argument, which is therefore not an option.
@@ -76,6 +83,8 @@ struct Timings {
     ask_limit: Duration,
     /// How long without an answer before it is told.
     silence: Duration,
+    /// How much silence, counted by questions that ran into their limit, ends a server whose engine outlives it.
+    kill: Duration,
     /// How long a server asked to stop is waited for.
     stop_limit: Duration,
 }
@@ -87,6 +96,7 @@ const TIMINGS: Timings = Timings {
     ask_every: Duration::from_secs(5),
     ask_limit: HEALTH_QUERY_TIMEOUT,
     silence: Duration::from_secs(30),
+    kill: Duration::from_secs(60),
     stop_limit: Duration::from_secs(30),
 };
 
@@ -111,11 +121,14 @@ impl From<ExitStatus> for End {
 enum Answer {
     /// Refused or no socket: nobody listens.
     Nobody,
-    /// Somebody listens, or may, and no health line came.
+    /// The question ran into its time limit: a connection taken and not answered, or a full queue.
+    Unanswered,
+    /// Somebody listens, or may, and no health line came for another reason.
     Silent,
     Health {
-        ready: bool,
+        state: HealthState,
         pid: u32,
+        outlives: bool,
     },
 }
 
@@ -124,12 +137,12 @@ impl From<QueryOutcome> for Answer {
         match outcome {
             QueryOutcome::NoListener => Self::Nobody,
             QueryOutcome::Valid(line) => Self::Health {
-                ready: line.state == HealthState::Ready,
+                state: line.state,
                 pid: line.pid,
+                outlives: line.engine_outlives,
             },
-            QueryOutcome::Timeout
-            | QueryOutcome::InvalidResponse(_)
-            | QueryOutcome::ConnectError(_) => Self::Silent,
+            QueryOutcome::Timeout => Self::Unanswered,
+            QueryOutcome::InvalidResponse(_) | QueryOutcome::ConnectError(_) => Self::Silent,
         }
     }
 }
@@ -140,6 +153,10 @@ enum Event {
     NotStarted(String),
     Ended(End),
     Answer(Answer),
+    /// The number of the process this guard holds a handle of, if any.
+    Held(Option<u32>),
+    /// What became of [`Action::Kill`].
+    Killed(Delivery),
     /// [`Decision::deadline`] was reached.
     Tick,
     /// SIGTERM or SIGINT.
@@ -156,8 +173,19 @@ enum Action {
     Start,
     /// SIGTERM to the server that was started.
     Terminate,
+    /// SIGKILL to the server, and report [`Event::Killed`].
+    Kill(Target),
     Tell(String),
     Exit(i32),
+}
+
+/// How the server that is killed is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// The one this guard started and has not collected.
+    Child,
+    /// The one it only watches and holds a handle of.
+    Held,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -174,6 +202,17 @@ enum Phase {
     Stopping { pid: u32, until: Instant },
 }
 
+/// What the last health line of the present server said of it.
+#[derive(Debug, Clone, Copy)]
+struct Line {
+    pid: u32,
+    state: HealthState,
+    outlives: bool,
+}
+
+/// Said when the guard ends and an engine may go on without any server.
+const ENGINE_LEFT: &str = "an engine may be left: `tickbrew engine-stop` ends it";
+
 /// The whole memory of the guard.
 struct Decision {
     timings: Timings,
@@ -187,6 +226,17 @@ struct Decision {
     /// Since when no health line came from the server.
     unanswered_since: Option<Instant>,
     told_silent: bool,
+    /// How much of that silence ended questions of this guard cover: what may end the server.
+    counted: Duration,
+    /// The kill of this silence was asked for.
+    kill_tried: bool,
+    /// The watched server was killed in this silence.
+    killed: bool,
+    line: Option<Line>,
+    /// The process this guard holds a handle of.
+    held: Option<u32>,
+    /// The engine of the last server that spoke of it goes on without that server, and no stop ended it.
+    engine_left: bool,
     /// Somebody has listened on the socket since our server was created.
     opened: bool,
     /// The last end told; `quiet` while ends repeat it, so their starts are not told either.
@@ -205,6 +255,12 @@ impl Decision {
             next_ask: None,
             unanswered_since: None,
             told_silent: false,
+            counted: Duration::ZERO,
+            kill_tried: false,
+            killed: false,
+            line: None,
+            held: None,
+            engine_left: false,
             opened: false,
             last_end: None,
             quiet: false,
@@ -240,6 +296,8 @@ impl Decision {
             }
             Event::Ended(end) => self.ended(end, now, &mut out),
             Event::Answer(answer) => self.answered(answer, now, &mut out),
+            Event::Held(pid) => self.held = pid,
+            Event::Killed(delivery) => self.killed(delivery, &mut out),
             Event::Tick => self.tick(now, &mut out),
             Event::Stop => self.stop(now, &mut out),
         }
@@ -252,6 +310,7 @@ impl Decision {
         }
         self.phase = Phase::Running { pid };
         self.heard();
+        self.line = None;
         self.unanswered_since = Some(now);
         self.opened = false;
         self.next_ask = Some(now + self.timings.ask_every);
@@ -273,6 +332,66 @@ impl Decision {
     fn heard(&mut self) {
         self.unanswered_since = None;
         self.told_silent = false;
+        self.counted = Duration::ZERO;
+        self.kill_tried = false;
+        self.killed = false;
+    }
+
+    /// Keeps what a health line said.
+    fn read(&mut self, pid: u32, state: HealthState, outlives: bool) {
+        self.line = Some(Line {
+            pid,
+            state,
+            outlives,
+        });
+        // Only a server that is ready and says nothing of it has no engine that goes on: one that starts has
+        // not said yet, and one that stops may still leave it.
+        if outlives {
+            self.engine_left = true;
+        } else if state == HealthState::Ready {
+            self.engine_left = false;
+        }
+    }
+
+    /// One question ran into its limit. It counts for no longer than the time between two, so what a
+    /// suspended guard or machine slept is not counted.
+    fn count(&mut self, asked: Instant, now: Instant) {
+        self.counted += now
+            .saturating_duration_since(asked)
+            .min(self.timings.ask_every);
+    }
+
+    /// How the present server would be killed, when it may be at all: its last line said that its engine
+    /// goes on without it and not that it is stopping, and the process of that line is one that can be told
+    /// apart.
+    fn target(&self) -> Option<Target> {
+        let line = self.line?;
+        if !line.outlives || line.state == HealthState::Stopping {
+            return None;
+        }
+        match self.phase {
+            Phase::Running { pid } if line.pid == pid => Some(Target::Child),
+            Phase::Watching { .. } if self.held == Some(line.pid) => Some(Target::Held),
+            _ => None,
+        }
+    }
+
+    fn killed(&mut self, delivery: Delivery, out: &mut Vec<Action>) {
+        let who = self.who();
+        let silence = seconds(self.timings.kill);
+        out.push(Action::Tell(match delivery {
+            Delivery::Sent => {
+                self.killed = matches!(self.phase, Phase::Watching { .. });
+                format!("killed {who} after {silence} without an answer; its engine goes on")
+            }
+            Delivery::Ended => format!(
+                "{who} had ended before it could be killed after {silence} without an answer"
+            ),
+            Delivery::NotProven => format!(
+                "{who} is not killed after {silence} without an answer: nothing proves which process that \
+                 would reach"
+            ),
+        }));
     }
 
     /// The server that is being asked, for a message.
@@ -296,8 +415,14 @@ impl Decision {
             (Phase::Asking, _) => {
                 self.heard();
                 let listens = format!("a server already listens on {}", self.socket.display());
+                self.line = None;
                 let pid = match answer {
-                    Answer::Health { pid, .. } => {
+                    Answer::Health {
+                        pid,
+                        state,
+                        outlives,
+                    } => {
+                        self.read(pid, state, outlives);
                         out.push(Action::Tell(format!(
                             "{listens} (process {pid}); watching it, starting nothing"
                         )));
@@ -305,6 +430,9 @@ impl Decision {
                     }
                     _ => {
                         self.unanswered_since = Some(asked);
+                        if answer == Answer::Unanswered {
+                            self.count(asked, now);
+                        }
                         out.push(Action::Tell(format!(
                             "{listens} and does not answer; watching it, starting nothing"
                         )));
@@ -313,7 +441,16 @@ impl Decision {
                 };
                 self.phase = Phase::Watching { pid };
             }
-            (Phase::Running { .. } | Phase::Watching { .. }, Answer::Health { ready, pid }) => {
+            (
+                Phase::Running { .. } | Phase::Watching { .. },
+                Answer::Health {
+                    state,
+                    pid,
+                    outlives,
+                },
+            ) => {
+                let ready = state == HealthState::Ready;
+                self.read(pid, state, outlives);
                 if let Phase::Watching { pid: watched } = &mut self.phase {
                     *watched = Some(pid);
                 }
@@ -331,8 +468,32 @@ impl Decision {
                     self.last_end = None;
                 }
             }
+            (Phase::Watching { .. }, Answer::Nobody) if self.killed => {
+                // One that this guard killed is one more end.
+                self.heard();
+                self.line = None;
+                self.next_ask = None;
+                self.again(
+                    now,
+                    |wait| {
+                        format!(
+                            "the watched server is gone; starting one in {}",
+                            seconds(wait)
+                        )
+                    },
+                    out,
+                );
+            }
             (Phase::Watching { .. }, Answer::Nobody) => {
                 // Start our own at once, with the count of ends as it was.
+                if self
+                    .line
+                    .is_some_and(|line| line.state == HealthState::Stopping)
+                {
+                    // It was asked to stop, and took its engine with it.
+                    self.engine_left = false;
+                }
+                self.line = None;
                 self.heard();
                 self.quiet = false;
                 self.last_end = None;
@@ -346,10 +507,21 @@ impl Decision {
             (Phase::Running { .. } | Phase::Watching { .. }, _) => {
                 self.opened |= answer != Answer::Nobody;
                 let since = *self.unanswered_since.get_or_insert(asked);
+                if answer == Answer::Unanswered {
+                    self.count(asked, now);
+                }
                 // Judged only when an outcome arrives: a server that recovered since the last question
                 // is never told.
                 if !self.told_silent && now >= since + self.timings.silence {
                     self.tell_silence(out);
+                }
+                if answer == Answer::Unanswered
+                    && !self.kill_tried
+                    && self.counted >= self.timings.kill
+                    && let Some(target) = self.target()
+                {
+                    self.kill_tried = true;
+                    out.push(Action::Kill(target));
                 }
             }
             (Phase::Waiting { .. } | Phase::Stopping { .. }, _) => self.next_ask = None,
@@ -363,8 +535,17 @@ impl Decision {
             "has not answered for"
         };
         self.told_silent = true;
+        // Only questions that run into their limit end in a kill.
+        let end = if !self.counted.is_zero() && self.target().is_some() {
+            format!(
+                "it is killed after {} without an answer",
+                seconds(self.timings.kill)
+            )
+        } else {
+            "it is not killed".into()
+        };
         out.push(Action::Tell(format!(
-            "{} {what} {}; it is not killed",
+            "{} {what} {}; {end}",
             self.who(),
             seconds(self.timings.silence)
         )));
@@ -394,14 +575,21 @@ impl Decision {
 
     fn ended(&mut self, end: End, now: Instant, out: &mut Vec<Action>) {
         match self.phase {
-            Phase::Stopping { .. } => out.push(Action::Exit(0)),
+            Phase::Stopping { .. } => {
+                if end == End::Status(0) {
+                    out.push(Action::Exit(0));
+                } else {
+                    out.push(Action::Tell(format!(
+                        "the server ended {}; {ENGINE_LEFT}",
+                        how(end)
+                    )));
+                    out.push(Action::Exit(1));
+                }
+            }
             Phase::Running { .. } => {
                 self.forget(out);
                 self.heard();
-                let how = match end {
-                    End::Status(code) => format!("with status {code}"),
-                    End::Signal(signal) => format!("by signal {signal}"),
-                };
+                let how = how(end);
                 match end {
                     End::Status(0) => {
                         out.push(Action::Tell(format!("the server ended {how}; stopping")));
@@ -467,17 +655,29 @@ impl Decision {
                 )));
                 out.push(Action::Exit(1));
             }
-            Phase::Watching { .. } => {
+            // One that this guard killed is not there to be left.
+            Phase::Watching { .. } if !self.killed => {
                 out.push(Action::Tell(
                     "stopping; the server that was only watched is left running".into(),
                 ));
                 out.push(Action::Exit(0));
             }
-            Phase::Asking | Phase::Waiting { .. } => {
+            Phase::Asking | Phase::Waiting { .. } | Phase::Watching { .. } if self.engine_left => {
+                out.push(Action::Tell(format!("stopping; {ENGINE_LEFT}")));
+                out.push(Action::Exit(1));
+            }
+            Phase::Asking | Phase::Waiting { .. } | Phase::Watching { .. } => {
                 out.push(Action::Tell("stopping".into()));
                 out.push(Action::Exit(0));
             }
         }
+    }
+}
+
+fn how(end: End) -> String {
+    match end {
+        End::Status(code) => format!("with status {code}"),
+        End::Signal(signal) => format!("by signal {signal}"),
     }
 }
 
@@ -500,12 +700,83 @@ impl Stops for ShutdownSignals {
     }
 }
 
+/// The longest a handle of a watched server is tried for. It is not part of the question.
+const HOLD_LIMIT: Duration = Duration::from_secs(2);
+
+/// Asks for the health. `hold` is given for a server that is not a child of this guard, with the process
+/// already held: when the line names another one, a handle of the listener is taken then, while it answers.
+/// Failing to take it changes nothing of the answer.
+async fn ask(
+    socket: PathBuf,
+    limit: Duration,
+    hold: Option<Option<u32>>,
+) -> (QueryOutcome, Option<ForeignProcess>) {
+    let outcome = query(&socket, limit).await;
+    let taken = match (&outcome, hold) {
+        (QueryOutcome::Valid(line), Some(held)) if held != Some(line.pid) => {
+            tokio::time::timeout(HOLD_LIMIT, take_handle(&socket))
+                .await
+                .ok()
+                .flatten()
+                .filter(|process| process.pid() == line.pid)
+        }
+        _ => None,
+    };
+    (outcome, taken)
+}
+
+/// The listener of `socket`, when it is held so that it can be killed: with a handle.
+async fn take_handle(socket: &Path) -> Option<ForeignProcess> {
+    let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
+    let process = ForeignProcess::of_listener(socket, &stream).await.ok()?;
+    process.has_ended().map(|_| process)
+}
+
+/// SIGKILL to the server that was started and is not collected, so its number is still its own. Its end is
+/// looked at first and not taken: that is for `try_wait`.
+fn kill_child(child: &Child) -> Delivery {
+    let pid = Pid::from_child(child);
+    let look = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    if matches!(waitid(WaitId::Pid(pid), look), Ok(Some(_))) {
+        return Delivery::Ended;
+    }
+    match kill_process(pid, Signal::KILL) {
+        Ok(()) => Delivery::Sent,
+        Err(Errno::SRCH) => Delivery::Ended,
+        Err(_) => Delivery::NotProven,
+    }
+}
+
+/// Collects every child that has ended but `own`, whose end is taken by `try_wait` alone. For the first
+/// process of a container, which is given the processes whose parent ended and, unless it collects them, keeps
+/// them forever.
+fn collect_others(own: Option<u32>) {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in processes.flatten() {
+        let pid = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok());
+        if pid != own
+            && let Some(pid) = pid.and_then(|pid| Pid::from_raw(i32::try_from(pid).ok()?))
+        {
+            // Only one of its own children that has ended is taken by this.
+            let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+        }
+    }
+}
+
 /// The server's end if it has ended, reaping it.
 fn reap(child: &mut Option<Child>) -> Option<End> {
     let status = child.as_mut()?.try_wait().ok()??;
     *child = None;
     Some(status.into())
 }
+
+/// A health question in course: what it found, and the handle it took.
+type Question = dyn Future<Output = (QueryOutcome, Option<ForeignProcess>)>;
 
 /// Carries out what `decision` says until it says to exit, and returns that status.
 async fn supervise(
@@ -518,16 +789,27 @@ async fn supervise(
     use tokio::signal::unix::{SignalKind, signal};
     // Installed before the first start, so no end is missed.
     let mut children = signal(SignalKind::child())?;
+    let first_process = std::process::id() == 1;
+    if first_process {
+        collect_others(None);
+    }
     let limit = decision.timings.ask_limit;
     let mut child: Option<Child> = None;
-    let mut question: Option<Pin<Box<dyn Future<Output = QueryOutcome>>>> = None;
+    let mut question: Option<Pin<Box<Question>>> = None;
+    // A watched server, held since it answered.
+    let mut held: Option<ForeignProcess> = None;
     let mut actions = VecDeque::from(decision.begin(Instant::now()));
     loop {
         while let Some(action) = actions.pop_front() {
             match action {
                 Action::Ask => {
-                    let path = socket.clone();
-                    question = Some(Box::pin(async move { query(&path, limit).await }));
+                    let watched = !matches!(decision.phase, Phase::Running { .. });
+                    let hold = watched.then(|| {
+                        held.as_ref()
+                            .filter(|process| process.has_ended() != Some(true))
+                            .map(ForeignProcess::pid)
+                    });
+                    question = Some(Box::pin(ask(socket.clone(), limit, hold)));
                 }
                 Action::Forget => question = None,
                 Action::Start => {
@@ -547,6 +829,15 @@ async fn supervise(
                         let _ = kill_process(Pid::from_child(child), Signal::TERM);
                     }
                 }
+                Action::Kill(target) => {
+                    let delivery = match target {
+                        Target::Child => child.as_ref().map_or(Delivery::Ended, kill_child),
+                        Target::Held => held
+                            .as_ref()
+                            .map_or(Delivery::NotProven, ForeignProcess::kill),
+                    };
+                    actions.extend(decision.step(Event::Killed(delivery), Instant::now()));
+                }
                 Action::Tell(line) => tell(&line),
                 Action::Exit(code) => return Ok(code),
             }
@@ -555,12 +846,29 @@ async fn supervise(
         let event = tokio::select! {
             biased;
             () = stops.next() => Event::Stop,
-            _ = children.recv() => match reap(&mut child) {
-                Some(end) => Event::Ended(end),
-                None => continue,
-            },
-            outcome = async { question.as_mut().expect("guarded").await }, if question.is_some() => {
+            _ = children.recv() => {
+                let end = reap(&mut child);
+                if first_process {
+                    collect_others(child.as_ref().map(Child::id));
+                }
+                match end {
+                    Some(end) => Event::Ended(end),
+                    None => continue,
+                }
+            }
+            (outcome, taken) = async { question.as_mut().expect("guarded").await },
+                if question.is_some() =>
+            {
                 question = None;
+                if taken.is_some() {
+                    held = taken;
+                }
+                // The handle of a process that the line no longer names says nothing.
+                if let QueryOutcome::Valid(line) = &outcome {
+                    held.take_if(|process| process.pid() != line.pid);
+                }
+                let holds = Event::Held(held.as_ref().map(ForeignProcess::pid));
+                actions.extend(decision.step(holds, Instant::now()));
                 Event::Answer(outcome.into())
             }
             () = async { tokio::time::sleep_until(due.expect("guarded").into()).await },
@@ -830,8 +1138,9 @@ mod tests {
     }
 
     const UP: Answer = Answer::Health {
-        ready: true,
+        state: HealthState::Ready,
         pid: 7,
+        outlives: false,
     };
 
     #[test]
@@ -1142,7 +1451,7 @@ mod tests {
         assert_eq!(told(&actions), ["stopping the server (process 7)"]);
         assert_eq!(does(&actions), [Action::Forget, Action::Terminate]);
         assert_eq!(run.decision.deadline(), Some(run.now + secs(30)));
-        assert_eq!(run.on(Event::Ended(End::Signal(15))), [Action::Exit(0)]);
+        assert_eq!(run.on(Event::Ended(End::Status(0))), [Action::Exit(0)]);
     }
 
     #[test]
@@ -1187,6 +1496,369 @@ mod tests {
             ["stopping; the server that was only watched is left running"]
         );
         assert_eq!(does(&actions), [Action::Exit(0)]);
+    }
+
+    // A frozen server.
+
+    /// The health line of a server whose engine goes on without it.
+    fn line(pid: u32, state: HealthState, outlives: bool) -> Answer {
+        Answer::Health {
+            state,
+            pid,
+            outlives,
+        }
+    }
+
+    const OUTLIVES: Answer = Answer::Health {
+        state: HealthState::Ready,
+        pid: 7,
+        outlives: true,
+    };
+
+    const KILLED: &str =
+        "killed the server (process 7) after 60s without an answer; its engine goes on";
+
+    const LEFT: &str = "an engine may be left: `tickbrew engine-stop` ends it";
+
+    impl Run {
+        /// Our own server (process 7) that answered `answer` once.
+        fn running(answer: Answer) -> Self {
+            let mut run = Self::new();
+            run.begin();
+            run.started(7);
+            run.asked(answer);
+            run
+        }
+
+        /// A server already there that answered `answer`, and the handle this guard holds.
+        fn watching(answer: Answer, held: Option<u32>) -> Self {
+            let mut run = Self::new();
+            run.begin();
+            run.on(Event::Held(held));
+            run.on(Event::Answer(answer));
+            run
+        }
+
+        /// The next question, answered at once.
+        fn asked(&mut self, answer: Answer) -> Vec<Action> {
+            assert_eq!(does(&self.tick()), [Action::Ask]);
+            self.on(Event::Answer(answer))
+        }
+
+        /// The next question, which runs into its limit.
+        fn unanswered(&mut self) -> Vec<Action> {
+            assert_eq!(does(&self.tick()), [Action::Ask]);
+            self.now += TIMINGS.ask_limit;
+            self.on(Event::Answer(Answer::Unanswered))
+        }
+
+        /// `count` questions that run into their limit; what was done and told, the questions aside.
+        fn frozen(&mut self, count: usize) -> Vec<Action> {
+            (0..count).flat_map(|_| self.unanswered()).collect()
+        }
+    }
+
+    #[test]
+    fn a_server_whose_engine_outlives_it_is_killed_at_60_seconds_of_silence_once() {
+        let mut run = Run::running(OUTLIVES);
+        let before = run.frozen(11);
+        assert_eq!(does(&before), [], "not before: {before:?}");
+        let at_60 = run.unanswered();
+        assert_eq!(does(&at_60), [Action::Kill(Target::Child)]);
+        // The first question without an answer was asked at 10 s.
+        assert_eq!(run.at(), secs(70));
+        assert_eq!(told(&run.on(Event::Killed(Delivery::Sent))), [KILLED]);
+        let after = run.frozen(40);
+        assert_eq!(after, [], "once for each silence");
+    }
+
+    #[test]
+    fn a_valid_line_starts_the_count_of_the_silence_again() {
+        let mut run = Run::running(OUTLIVES);
+        assert_eq!(does(&run.frozen(11)), []);
+        run.asked(OUTLIVES);
+        assert_eq!(does(&run.frozen(11)), []);
+        assert_eq!(does(&run.unanswered()), [Action::Kill(Target::Child)]);
+        // Another silence, another kill.
+        run.asked(OUTLIVES);
+        assert_eq!(does(&run.frozen(12)), [Action::Kill(Target::Child)]);
+    }
+
+    #[test]
+    fn a_server_is_never_killed_without_engine_outlives_or_while_stopping() {
+        for answer in [
+            UP,
+            line(7, HealthState::Starting, false),
+            line(7, HealthState::Stopping, false),
+            line(7, HealthState::Stopping, true),
+        ] {
+            let mut run = Run::running(answer);
+            let done = run.frozen(40);
+            assert_eq!(does(&done), [], "{answer:?}");
+            assert_eq!(
+                told(&done),
+                ["the server (process 7) has not answered for 30s; it is not killed"],
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_is_never_killed_when_the_last_line_named_another_process() {
+        let mut run = Run::running(line(8, HealthState::Ready, true));
+        assert_eq!(does(&run.frozen(40)), []);
+    }
+
+    #[test]
+    fn a_question_whose_limit_was_seen_minutes_later_counts_as_one() {
+        let mut run = Run::running(OUTLIVES);
+        assert_eq!(does(&run.frozen(10)), []);
+        // The guard, or the machine, was suspended with a question in course.
+        assert_eq!(run.tick(), [Action::Ask]);
+        run.now += secs(5 * 60);
+        assert_eq!(does(&run.on(Event::Answer(Answer::Unanswered))), []);
+        assert_eq!(does(&run.unanswered()), [Action::Kill(Target::Child)]);
+    }
+
+    #[test]
+    fn invalid_lines_errors_and_nobody_listening_never_count_towards_the_kill() {
+        for other in [Answer::Silent, Answer::Nobody] {
+            let mut run = Run::running(OUTLIVES);
+            for _ in 0..60 {
+                assert_eq!(does(&run.asked(other)), [], "{other:?}");
+            }
+            // Nor do they end a count.
+            assert_eq!(does(&run.frozen(11)), []);
+            assert_eq!(does(&run.asked(other)), []);
+            assert_eq!(does(&run.unanswered()), [Action::Kill(Target::Child)]);
+        }
+    }
+
+    #[test]
+    fn the_line_of_30_seconds_says_whether_the_server_is_killed() {
+        let mut run = Run::running(OUTLIVES);
+        let done = run.frozen(12);
+        assert_eq!(
+            told(&done),
+            [
+                "the server (process 7) has not answered for 30s; it is killed after 60s without an answer"
+            ]
+        );
+        // Lines that cannot be read kill nothing.
+        let mut run = Run::running(OUTLIVES);
+        let lines: Vec<String> = (0..20)
+            .flat_map(|_| told(&run.asked(Answer::Silent)))
+            .collect();
+        assert_eq!(
+            lines,
+            ["the server (process 7) has not answered for 30s; it is not killed"]
+        );
+    }
+
+    #[test]
+    fn a_kill_that_could_not_be_made_is_told_and_not_tried_again() {
+        for (delivery, said) in [
+            (
+                Delivery::Ended,
+                "the server (process 7) had ended before it could be killed after 60s without an answer",
+            ),
+            (
+                Delivery::NotProven,
+                "the server (process 7) is not killed after 60s without an answer: nothing proves which process that would reach",
+            ),
+        ] {
+            let mut run = Run::watching(OUTLIVES, Some(7));
+            assert_eq!(does(&run.frozen(12)), [Action::Kill(Target::Held)]);
+            assert_eq!(told(&run.on(Event::Killed(delivery))), [said]);
+            assert_eq!(run.frozen(30), []);
+            // It was not killed by this guard: its end is followed by a start at once.
+            assert_eq!(does(&run.asked(Answer::Nobody)), [Action::Start]);
+        }
+    }
+
+    #[test]
+    fn after_the_kill_of_its_own_server_the_usual_waits_follow() {
+        let mut run = Run::running(OUTLIVES);
+        run.frozen(12);
+        run.on(Event::Killed(Delivery::Sent));
+        let (told, wait) = run.ended(End::Signal(9));
+        assert_eq!(
+            told,
+            ["the server ended by signal 9; starting it again in 1s"]
+        );
+        assert_eq!(wait, secs(1));
+        run.started(7);
+        run.asked(OUTLIVES);
+        assert_eq!(does(&run.frozen(12)), [Action::Kill(Target::Child)]);
+        run.on(Event::Killed(Delivery::Sent));
+        assert_eq!(run.ended(End::Signal(9)).1, secs(5));
+    }
+
+    #[test]
+    fn a_watched_server_it_killed_is_followed_by_the_usual_waits_and_counts_as_an_end() {
+        let mut run = Run::watching(OUTLIVES, Some(7));
+        let done = run.frozen(12);
+        assert_eq!(does(&done), [Action::Kill(Target::Held)]);
+        assert_eq!(told(&run.on(Event::Killed(Delivery::Sent))), [KILLED]);
+        let gone = run.asked(Answer::Nobody);
+        assert_eq!(
+            told(&gone),
+            ["the watched server is gone; starting one in 1s"]
+        );
+        assert_eq!(does(&gone), [], "not at once");
+        assert_eq!(run.decision.deadline(), Some(run.now + secs(1)));
+        assert_eq!(run.tick(), [Action::Ask]);
+        assert_eq!(run.on(Event::Answer(Answer::Nobody)), [Action::Start]);
+        run.on(Event::Started(8));
+        assert_eq!(run.ended(End::Status(1)).1, secs(5), "the kill counts");
+    }
+
+    #[test]
+    fn a_watched_server_is_killed_only_through_a_handle_of_the_process_of_its_line() {
+        for held in [None, Some(8)] {
+            let mut run = Run::watching(OUTLIVES, held);
+            let done = run.frozen(40);
+            assert_eq!(does(&done), [], "{held:?}");
+            assert_eq!(
+                told(&done),
+                ["the server (process 7) has not answered for 30s; it is not killed"]
+            );
+        }
+        // The handle may be had by a later question.
+        let mut run = Run::watching(OUTLIVES, None);
+        run.on(Event::Held(Some(7)));
+        run.asked(OUTLIVES);
+        assert_eq!(does(&run.frozen(12)), [Action::Kill(Target::Held)]);
+    }
+
+    #[test]
+    fn a_server_that_was_frozen_before_this_guard_began_is_never_killed() {
+        let mut run = Run::watching(Answer::Unanswered, None);
+        assert_eq!(does(&run.frozen(60)), []);
+    }
+
+    #[test]
+    fn the_line_of_an_earlier_server_kills_nothing() {
+        let mut run = Run::running(OUTLIVES);
+        run.on(Event::Held(Some(7)));
+        run.ended(End::Signal(9));
+        // Another server is there now and does not answer.
+        assert_eq!(does(&run.on(Event::Answer(Answer::Unanswered))), []);
+        assert_eq!(does(&run.frozen(60)), []);
+    }
+
+    #[test]
+    fn a_stop_ends_with_1_when_the_server_did_not_end_with_0() {
+        for (end, how) in [
+            (End::Status(1), "with status 1"),
+            (End::Status(2), "with status 2"),
+            (End::Signal(15), "by signal 15"),
+        ] {
+            let mut run = Run::running(UP);
+            run.on(Event::Stop);
+            let actions = run.on(Event::Ended(end));
+            assert_eq!(told(&actions), [format!("the server ended {how}; {LEFT}")]);
+            assert_eq!(does(&actions), [Action::Exit(1)]);
+        }
+    }
+
+    /// A server that said its engine outlives it and ended by a signal; the guard is in the wait.
+    fn left_an_engine() -> Run {
+        let mut run = Run::running(OUTLIVES);
+        run.on(Event::Ended(End::Signal(9)));
+        run
+    }
+
+    fn assert_stops_leaving_an_engine(mut run: Run) {
+        let actions = run.on(Event::Stop);
+        assert_eq!(told(&actions), [format!("stopping; {LEFT}")]);
+        assert_eq!(does(&actions), [Action::Exit(1)]);
+    }
+
+    fn assert_stops_with_0(mut run: Run) {
+        let actions = run.on(Event::Stop);
+        assert_eq!(told(&actions), ["stopping"]);
+        assert_eq!(does(&actions), [Action::Exit(0)]);
+    }
+
+    #[test]
+    fn a_stop_with_no_server_ends_with_1_when_the_engine_of_the_last_one_is_alive() {
+        // During the wait.
+        assert_stops_leaving_an_engine(left_an_engine());
+        // During the question before a start.
+        let mut run = left_an_engine();
+        assert_eq!(run.tick(), [Action::Ask]);
+        assert_stops_leaving_an_engine(run);
+        // A server that ended before it said anything changes nothing.
+        let mut run = left_an_engine();
+        run.tick();
+        run.started(8);
+        run.asked(line(8, HealthState::Starting, false));
+        run.on(Event::Ended(End::Status(1)));
+        assert_stops_leaving_an_engine(run);
+        // Nor does a start that failed.
+        let mut run = left_an_engine();
+        run.tick();
+        run.on(Event::Answer(Answer::Nobody));
+        run.on(Event::NotStarted("gone".into()));
+        assert_stops_leaving_an_engine(run);
+        // The watched one that it killed left its engine.
+        let mut run = Run::watching(OUTLIVES, Some(7));
+        run.frozen(12);
+        run.on(Event::Killed(Delivery::Sent));
+        run.asked(Answer::Nobody);
+        assert_stops_leaving_an_engine(run);
+    }
+
+    #[test]
+    fn a_stop_right_after_the_kill_of_a_watched_server_ends_as_one_with_no_server() {
+        let mut run = Run::watching(OUTLIVES, Some(7));
+        run.frozen(12);
+        run.on(Event::Killed(Delivery::Sent));
+        assert_stops_leaving_an_engine(run);
+    }
+
+    #[test]
+    fn a_stop_with_no_server_ends_with_0_when_no_engine_was_left() {
+        // A ready server that says nothing of an engine that goes on.
+        let mut run = left_an_engine();
+        run.tick();
+        run.started(8);
+        run.asked(line(8, HealthState::Ready, false));
+        run.on(Event::Ended(End::Status(1)));
+        assert_stops_with_0(run);
+        // A watched server that was stopping took its engine with it.
+        let mut run = Run::watching(OUTLIVES, Some(7));
+        run.asked(line(7, HealthState::Stopping, false));
+        run.asked(Answer::Nobody);
+        run.on(Event::Started(8));
+        run.on(Event::Ended(End::Status(1)));
+        assert_stops_with_0(run);
+    }
+
+    #[test]
+    fn a_frozen_server_is_not_killed_while_the_guard_is_stopping() {
+        let mut run = Run::running(OUTLIVES);
+        run.frozen(11);
+        assert_eq!(run.tick(), [Action::Ask]);
+        run.on(Event::Stop);
+        run.now += TIMINGS.ask_limit;
+        assert_eq!(run.on(Event::Answer(Answer::Unanswered)), []);
+        let actions = run.tick();
+        assert_eq!(does(&actions), [Action::Exit(1)]);
+    }
+
+    #[test]
+    fn a_question_that_ran_into_its_limit_is_told_apart_from_the_other_failures() {
+        assert_eq!(Answer::from(QueryOutcome::Timeout), Answer::Unanswered);
+        assert_eq!(
+            Answer::from(QueryOutcome::InvalidResponse("x".into())),
+            Answer::Silent
+        );
+        assert_eq!(
+            Answer::from(QueryOutcome::ConnectError("x".into())),
+            Answer::Silent
+        );
     }
 
     fn parsed(args: &[&str]) -> Result<Parsed, String> {
@@ -1275,6 +1947,7 @@ mod tests {
         ask_every: Duration::from_millis(40),
         ask_limit: Duration::from_millis(40),
         silence: Duration::from_millis(200),
+        kill: Duration::from_millis(400),
         stop_limit: Duration::from_millis(300),
     };
 
@@ -1452,11 +2125,17 @@ mod tests {
     #[test]
     fn the_loop_ends_with_0_when_the_server_obeys_the_stop() {
         let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = format!(
+            "trap 'kill $!; exit 0' TERM; sleep 20 & : > '{}'; wait $!",
+            ready.display()
+        );
         let (code, lines) = looped(
             &dir.path().join("health.sock"),
-            || shell("exec sleep 20"),
+            || shell(&script),
             |line, stop| {
                 if line.starts_with("started the server") {
+                    wait_for_file(&ready, Duration::from_secs(5));
                     stop.try_send(()).unwrap();
                 }
             },
@@ -1466,6 +2145,39 @@ mod tests {
             lines.last().unwrap().starts_with("stopping the server"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn the_loop_ends_with_1_when_the_server_dies_of_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (code, lines) = looped(
+            &dir.path().join("health.sock"),
+            || shell("exec sleep 20"),
+            |line, stop| {
+                if line.starts_with("started the server") {
+                    stop.try_send(()).unwrap();
+                }
+            },
+        );
+        assert_eq!(code, 1, "{lines:?}");
+        assert_eq!(
+            lines.last().unwrap(),
+            &format!("the server ended by signal 15; {LEFT}")
+        );
+    }
+
+    #[test]
+    fn a_server_that_had_ended_is_not_signaled_and_its_end_is_still_to_be_taken() {
+        let mut child = shell("exit 7").unwrap().spawn().unwrap();
+        let pid = Pid::from_child(&child);
+        // Waits for the end without taking it.
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        assert_eq!(kill_child(&child), Delivery::Ended);
+        assert_eq!(child.try_wait().unwrap().and_then(|s| s.code()), Some(7));
     }
 
     #[test]
@@ -1604,13 +2316,15 @@ mod tests {
             pid: 7,
             since: 0,
             doing: Some("starting the engine".into()),
+            engine_outlives: false,
             raw: String::new(),
         }));
         assert_eq!(
             starting,
             Answer::Health {
-                ready: false,
-                pid: 7
+                state: HealthState::Starting,
+                pid: 7,
+                outlives: false
             }
         );
         let mut run = Run::new();
@@ -1675,5 +2389,281 @@ mod tests {
         );
         assert_eq!(lines[2], "the server ended with status 0; stopping");
         assert_eq!(lines.len(), 3, "{lines:?}");
+    }
+
+    /// Frozen servers: small real processes that answer the health socket and are stopped with SIGSTOP.
+    #[cfg(target_os = "linux")]
+    mod frozen {
+        use super::*;
+
+        const FROZEN: Timings = Timings {
+            waits: &[Duration::from_millis(20), Duration::from_millis(40)],
+            window: Duration::from_secs(60),
+            ask_every: Duration::from_millis(200),
+            ask_limit: Duration::from_millis(200),
+            silence: Duration::from_millis(600),
+            kill: Duration::from_millis(1200),
+            stop_limit: Duration::from_millis(300),
+        };
+
+        const HELPER_SOCKET: &str = "TICKBREW_TEST_HEALTH_SOCKET";
+        const HELPER_PID: &str = "TICKBREW_TEST_HEALTH_PID";
+
+        /// Not a test: the health socket of a server whose engine outlives it, when [`helper`] runs this test
+        /// program as that process. Its line names its own process, or the one it is told to.
+        #[test]
+        fn helper_health_server() {
+            let Some(socket) = std::env::var_os(HELPER_SOCKET) else {
+                return;
+            };
+            let pid = std::env::var(HELPER_PID)
+                .map_or_else(|_| std::process::id(), |pid| pid.parse().unwrap());
+            // Never left behind, stopped or not: killed when the thread of the test that started it ends.
+            rustix::process::set_parent_process_death_signal(Some(Signal::KILL)).unwrap();
+            std::thread::spawn(|| {
+                std::thread::sleep(secs(60));
+                std::process::exit(3);
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let socket_at = tokio::net::UnixSocket::new_stream().unwrap();
+                socket_at.bind(Path::new(&socket)).unwrap();
+                // A short queue, so that a test can fill it.
+                let listener = socket_at.listen(4).unwrap();
+                let line = format!(
+                    "{{\"state\":\"ready\",\"pid\":{pid},\"since\":1,\"engine_outlives\":true}}\n"
+                );
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let _ = stream.writable().await;
+                    let _ = stream.try_write(line.as_bytes());
+                }
+            });
+        }
+
+        fn helper(socket: &Path, named: Option<u32>) -> Command {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "guard::tests::frozen::helper_health_server"])
+                .env(HELPER_SOCKET, socket)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            if let Some(pid) = named {
+                command.env(HELPER_PID, pid.to_string());
+            }
+            command
+        }
+
+        /// Killed when dropped.
+        struct Running(Child);
+
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn wait_answers(socket: &Path) {
+            let deadline = Instant::now() + secs(10);
+            while std::os::unix::net::UnixStream::connect(socket).is_err() {
+                assert!(Instant::now() < deadline, "no helper on {socket:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Connects until the queue of the socket is full, and keeps the connections.
+        fn fill_queue(socket: &Path) -> Vec<tokio::net::UnixStream> {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        runtime.block_on(async {
+                            let mut held = Vec::new();
+                            loop {
+                                match tokio::net::UnixStream::connect(socket).await {
+                                    Ok(stream) => held.push(stream),
+                                    Err(e) => {
+                                        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+                                        return held;
+                                    }
+                                }
+                                assert!(held.len() < 64, "the queue never filled");
+                            }
+                        })
+                    })
+                    .join()
+                    .unwrap()
+            })
+        }
+
+        fn ended_by(child: &mut Child) -> Option<i32> {
+            let deadline = Instant::now() + secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status.signal();
+                }
+                assert!(Instant::now() < deadline, "it did not end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn stopped(pid: u32) -> bool {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .unwrap()
+                    .trim_start()
+                    .starts_with('T')
+            })
+        }
+
+        #[test]
+        fn the_loop_kills_a_frozen_watched_server_through_the_handle_it_took_while_it_answered() {
+            for full_queue in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let socket = dir.path().join("health.sock");
+                let mut server = Running(helper(&socket, None).spawn().unwrap());
+                wait_answers(&socket);
+                let pid = server.0.id();
+                let mut queued = Vec::new();
+                let starts = AtomicUsize::new(0);
+                let (code, lines) = looped_with(
+                    FROZEN,
+                    &socket,
+                    || {
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        shell("exit 0")
+                    },
+                    |line, stop| {
+                        if line.contains("watching it") {
+                            // The handle was taken by the question that found it.
+                            kill_process(Pid::from_child(&server.0), Signal::STOP).unwrap();
+                            if full_queue {
+                                queued = fill_queue(&socket);
+                            }
+                        } else if line.contains("it is not killed") {
+                            // So that a wrong decision ends the test and not only the limit of the loop.
+                            stop.try_send(()).unwrap();
+                        }
+                    },
+                );
+                assert_eq!(code, 0, "full queue {full_queue}: {lines:?}");
+                assert_eq!(
+                    lines[1..4],
+                    [
+                        format!(
+                            "the server (process {pid}) has not answered for 600ms; it is killed after \
+                             1200ms without an answer"
+                        ),
+                        format!(
+                            "killed the server (process {pid}) after 1200ms without an answer; its engine \
+                             goes on"
+                        ),
+                        "the watched server is gone; starting one in 20ms".to_owned(),
+                    ],
+                    "{lines:?}"
+                );
+                assert_eq!(ended_by(&mut server.0), Some(9), "{lines:?}");
+                assert_eq!(starts.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[test]
+        fn the_loop_never_kills_a_watched_server_whose_handle_cannot_be_had() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("health.sock");
+            // The line names a process that is not the listener: there is no handle of the one it names.
+            let mut named = Running(Command::new("sleep").arg("60").spawn().unwrap());
+            let mut server = Running(helper(&socket, Some(named.0.id())).spawn().unwrap());
+            wait_answers(&socket);
+            let pid = server.0.id();
+            let mut ender = None;
+            let (code, lines) = looped_with(
+                FROZEN,
+                &socket,
+                || shell("exit 0"),
+                |line, _| {
+                    if line.contains("watching it") {
+                        kill_process(Pid::from_child(&server.0), Signal::STOP).unwrap();
+                    } else if line.contains("has not answered") {
+                        ender = Some(std::thread::spawn(move || {
+                            // Long past the silence that kills.
+                            std::thread::sleep(FROZEN.kill * 2);
+                            let still = stopped(pid);
+                            let process = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+                            kill_process(process, Signal::KILL).unwrap();
+                            still
+                        }));
+                    }
+                },
+            );
+            assert!(
+                ender.expect("the silence was told").join().unwrap(),
+                "the server was still there: {lines:?}"
+            );
+            assert_eq!(code, 0, "{lines:?}");
+            assert!(lines[1].ends_with("it is not killed"), "{lines:?}");
+            assert!(lines.iter().all(|l| !l.contains("killed the")), "{lines:?}");
+            assert!(lines[2].contains("is gone; starting one"), "{lines:?}");
+            assert!(named.0.try_wait().unwrap().is_none(), "nothing signaled it");
+            assert_eq!(ended_by(&mut server.0), Some(9));
+        }
+
+        #[test]
+        fn the_loop_kills_its_own_frozen_server_and_takes_its_end_as_any_other() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("health.sock");
+            let starts = AtomicUsize::new(0);
+            let mut freezer = None;
+            let mut pid = 0;
+            let (code, lines) = looped_with(
+                FROZEN,
+                &socket,
+                || match starts.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(helper(&socket, None)),
+                    _ => shell("exit 0"),
+                },
+                |line, stop| {
+                    if let Some(rest) = line.strip_prefix("started the server (process ")
+                        && freezer.is_none()
+                    {
+                        pid = rest.trim_end_matches(')').parse().unwrap();
+                        let process = Pid::from_raw(pid).unwrap();
+                        let socket = socket.clone();
+                        freezer = Some(std::thread::spawn(move || {
+                            wait_answers(&socket);
+                            // Some of its lines are read before it freezes.
+                            std::thread::sleep(FROZEN.ask_every * 4);
+                            kill_process(process, Signal::STOP).unwrap();
+                        }));
+                    } else if line.contains("it is not killed") {
+                        let _ = kill_process(Pid::from_raw(pid).unwrap(), Signal::KILL);
+                        stop.try_send(()).unwrap();
+                    }
+                },
+            );
+            freezer.expect("it started").join().unwrap();
+            assert_eq!(code, 0, "{lines:?}");
+            assert!(
+                lines.contains(&format!(
+                    "killed the server (process {pid}) after 1200ms without an answer; its engine goes on"
+                )),
+                "{lines:?}"
+            );
+            assert!(
+                lines.contains(
+                    &"the server ended by signal 9; starting it again in 20ms".to_owned()
+                ),
+                "{lines:?}"
+            );
+            assert_eq!(starts.load(Ordering::SeqCst), 2);
+        }
     }
 }

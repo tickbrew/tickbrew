@@ -55,7 +55,8 @@ what the engine reported.
   with `--no-spawn-engine` (which takes no other lock), and removes the socket on exit only if it is still its own.
   A `--no-spawn-engine` `serve` running beside another `serve` in the same runtime directory therefore needs its
   own `--health-socket`. The line carries `"engine_outlives": true` while the server is `ready` with an engine that
-  is `running` and would go on without it; never while `stopping`, nor with `--no-spawn-engine`.
+  is `running` and would go on without it; never while `stopping`, nor with `--no-spawn-engine`. Absent means `false`;
+  a line where it is not a boolean is not a health line.
 - A `tickbrew serve` that spawns the engine also holds an exclusive advisory lock (`flock`) on
   `<runtime-dir>/serve.lock` (and `<engine-socket>.lock`) for its whole life. A second spawning `serve` on the
   same runtime directory exits immediately with status `1` before touching the socket or spawning an engine. The
@@ -82,7 +83,11 @@ what the engine reported.
   SIGTERM; `2` wrong arguments (an empty path is one), or a directory that `serve` refuses. With `1` and `2` the
   reason goes to stderr.
 - `tickbrew guard [-- <serve arguments>]` keeps one `serve` running by those statuses and that health socket; nothing
-  depends on it. See `docs/gateway-recovery.md` § The guard.
+  depends on it. A server that does not answer is told at 30 s. At 60 s it is killed with SIGKILL and started again,
+  only if its last health line said `engine_outlives` and the process is proven to be the one of that line; any other
+  is told and not killed. Asked to stop, the guard exits `0`, or `1` when its server did not end with `0`, was left
+  running, or left an engine alive. As process 1 it collects the ended processes it did not start. See
+  `docs/gateway-recovery.md` § The guard.
 - The client only knows `server_url` and a token.
 
 ## Configuration

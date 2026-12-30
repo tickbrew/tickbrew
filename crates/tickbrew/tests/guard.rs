@@ -22,8 +22,8 @@ use std::{
 };
 
 use common::{
-    ALICE, Frozen, ID_A, ID_B, SERIAL, SIM_1, assert_no_command_twice, engines_of, http, pid_alive,
-    send_signal, socket_peer_pid, wait_until,
+    ALICE, Frozen, ID_A, ID_B, SERIAL, SIM_1, assert_no_command_twice, children_of, engines_of,
+    http, pid_alive, send_signal, socket_peer_pid, wait_until,
 };
 use serde_json::{Value, json};
 use tickbrew_client_core::{AccountFeed, Client, StreamStatus, Waits};
@@ -33,6 +33,9 @@ const PREFIX: &str = "tickbrew guard: ";
 const ACCOUNT: &str = "adapter:/sim/TickBrew/sim/SIM-001";
 /// Longest wait for a server to be started and be ready.
 const STARTUP: Duration = Duration::from_secs(90);
+
+/// The guard asks every 5 s: after this, one of its questions has found a server that was already ready.
+const SEEN_READY: Duration = Duration::from_secs(7);
 
 /// Every process whose command line names `dir`: the guard, its server and the engine all do.
 fn processes_of(dir: &Path) -> Vec<u32> {
@@ -281,6 +284,17 @@ impl Guard {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    /// The last word of the first line, of the guard or of its server, that contains `needle`.
+    fn said(&self, needle: &str) -> Vec<String> {
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(needle))
+            .filter_map(|l| l.rsplit(' ').next().map(str::to_owned))
+            .collect()
     }
 
     fn stop(&mut self) -> Option<i32> {
@@ -735,10 +749,12 @@ fn a_guard_that_died_leaves_the_server_and_the_next_one_watches_it() {
     sandbox.assert_no_process_left();
 }
 
-/// Takes about 70 s: the real 30 s without an answer and the real 30 s limit of a stop.
+// The frozen servers: the real 30 s and 60 s. These tests take a minute or more each and therefore do not
+// wait for one another nor for the others (`SERIAL`).
+
+/// Takes about 85 s: frozen for 45 s, and then the real 30 s limit of a stop.
 #[test]
-fn a_frozen_server_is_told_once_and_never_killed() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+fn a_server_frozen_45_s_is_told_once_and_not_killed() {
     let sandbox = Sandbox::new();
     let addr = free_addr();
     let mut guard = sandbox.guard(&sandbox.serve_args(addr));
@@ -750,16 +766,26 @@ fn a_frozen_server_is_told_once_and_never_killed() {
         json!({"order_type":"stop","trigger_price":"150.00","custody":"local"}),
     );
     wait_order_state(addr, ID_A, "emulated");
+    std::thread::sleep(SEEN_READY);
 
     let frozen = Frozen::new(server);
     let since = Instant::now();
-    guard.wait_told("has not answered for 30s", 1, Duration::from_secs(45));
+    guard.wait_told(
+        "has not answered for 30s; it is killed after 60s without an answer",
+        1,
+        Duration::from_secs(45),
+    );
     assert!(
         since.elapsed() >= Duration::from_secs(29),
         "{:?}",
         since.elapsed()
     );
-    std::thread::sleep(Duration::from_secs(6));
+    std::thread::sleep(Duration::from_secs(45).saturating_sub(since.elapsed()));
+    assert!(
+        guard.told("killed the server").is_empty(),
+        "{}",
+        guard.all()
+    );
     assert_eq!(guard.told("has not answered").len(), 1, "{}", guard.all());
     assert!(guard.running() && pid_alive(server) && pid_alive(engine));
     drop(frozen);
@@ -796,6 +822,244 @@ fn a_frozen_server_is_told_once_and_never_killed() {
     assert!(pid_alive(server) && pid_alive(engine));
     // It was asked to stop: it does when it wakes up, with its engine.
     drop(frozen);
+    sandbox.assert_no_process_left();
+}
+
+/// A server frozen for good, the child of its guard or (`watched`) one that the guard only watches: killed,
+/// and another one takes back the same engine with its orders.
+fn frozen_for_good(watched: bool) {
+    let sandbox = Sandbox::new();
+    let addr = free_addr();
+    let args = sandbox.serve_args(addr);
+    let mut first = sandbox.guard(&args);
+    let server = sandbox.wait_ready(None);
+    let engine = engine_of(&sandbox);
+    post_order(addr, ID_A, json!({"order_type":"limit","price":"90.00"}));
+    wait_order_state(addr, ID_A, "accepted");
+    let connected = "connected to the engine, run_id ";
+    let run_id = first.said(connected).pop().expect("a run_id");
+
+    let mut second;
+    let guard = if watched {
+        send_signal(first.pid(), "-KILL");
+        first.wait_exit(Duration::from_secs(5));
+        second = sandbox.guard(&args);
+        second.wait_told(&format!("(process {server}); watching it"), 1, STARTUP);
+        &mut second
+    } else {
+        std::thread::sleep(SEEN_READY);
+        &mut first
+    };
+
+    // Never continued: whatever is left of it when the test fails, the sandbox kills.
+    send_signal(server, "-STOP");
+    let since = Instant::now();
+    guard.wait_told(
+        "has not answered for 30s; it is killed after 60s without an answer",
+        1,
+        Duration::from_secs(45),
+    );
+    guard.wait_told(
+        &format!(
+            "killed the server (process {server}) after 60s without an answer; its engine goes on"
+        ),
+        1,
+        Duration::from_secs(45),
+    );
+    let took = since.elapsed();
+    assert!(
+        took >= Duration::from_secs(59) && took < Duration::from_secs(80),
+        "{took:?}"
+    );
+    guard.wait_told(
+        if watched {
+            "the watched server is gone; starting one in 1s"
+        } else {
+            "the server ended by signal 9; starting it again in 1s"
+        },
+        1,
+        Duration::from_secs(15),
+    );
+    let next = sandbox.wait_ready(Some(server));
+    assert_ne!(next, server);
+    assert!(!pid_alive(server));
+    assert_eq!(engine_of(&sandbox), engine, "the same engine");
+    wait_order_state(addr, ID_A, "accepted");
+    assert_eq!(
+        guard.said(connected).last(),
+        Some(&run_id),
+        "{}",
+        guard.all()
+    );
+    assert_no_command_twice(&sandbox.path("commands.ndjson"), &[ID_A]);
+    assert_eq!(guard.stop(), Some(0), "{}", guard.all());
+    sandbox.assert_no_process_left();
+}
+
+#[test]
+fn a_server_frozen_for_good_is_killed_at_60_s_and_the_next_one_takes_back_the_engine() {
+    frozen_for_good(false);
+}
+
+#[test]
+fn a_watched_server_frozen_for_good_is_killed_at_60_s_and_replaced() {
+    frozen_for_good(true);
+}
+
+/// Takes about 80 s.
+#[test]
+fn a_server_frozen_before_the_guard_began_is_told_and_never_killed() {
+    let sandbox = Sandbox::new();
+    let args = sandbox.serve_args(free_addr());
+    let first = sandbox.guard(&args);
+    let server = sandbox.wait_ready(None);
+    let engine = engine_of(&sandbox);
+    drop(first); // SIGKILL
+    let frozen = Frozen::new(server);
+
+    let mut guard = sandbox.guard(&args);
+    guard.wait_told("does not answer; watching it", 1, STARTUP);
+    std::thread::sleep(Duration::from_secs(75));
+    assert_eq!(
+        guard.told("has not answered for"),
+        [format!(
+            "{PREFIX}the server on {} has not answered for 30s; it is not killed",
+            sandbox.rt().join("health.sock").display()
+        )]
+    );
+    assert!(
+        guard.told("killed the server").is_empty(),
+        "{}",
+        guard.all()
+    );
+    assert!(guard.told("started the server").is_empty());
+    assert!(guard.running() && pid_alive(server) && pid_alive(engine));
+
+    drop(frozen);
+    guard.wait_told("answers again", 1, Duration::from_secs(20));
+    assert_eq!(sandbox.wait_ready(None), server);
+    assert_eq!(guard.stop(), Some(0), "{}", guard.all());
+    send_signal(server, "-TERM");
+    sandbox.assert_no_process_left();
+}
+
+// The guard as the first process of a container.
+
+/// Starts a process that the guard does not start, and then becomes the guard, which therefore has it as a
+/// child.
+const WITH_A_STRANGER: &str = "sleep 8 & exec \"$0\" \"$@\"";
+
+const AS_FIRST: [&str; 6] = [
+    "--user",
+    "--map-root-user",
+    "--pid",
+    "--fork",
+    "--mount-proc",
+    "--kill-child",
+];
+
+/// The state letter of `/proc/<pid>/stat`; `None` once the process is collected.
+fn state_of(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit(')').next()?.trim_start().chars().next()
+}
+
+/// The child of `parent` whose command line has `argument`.
+fn child_with(parent: u32, argument: &str) -> u32 {
+    let mut found = 0;
+    wait_until(&format!("a child of {parent} with {argument}"), || {
+        found = children_of(parent)
+            .into_iter()
+            .find(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|line| line.split(|&b| b == 0).any(|a| a == argument.as_bytes()))
+            })
+            .unwrap_or(0);
+        found != 0
+    });
+    found
+}
+
+fn with_a_stranger(sandbox: &Sandbox, first_process: bool) -> Guard {
+    let mut cmd = if first_process {
+        let mut cmd = sandbox.command(Path::new("unshare"), AS_FIRST[0]);
+        cmd.args(&AS_FIRST[1..]).arg("/bin/sh");
+        cmd
+    } else {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.envs(
+            sandbox
+                .command(Path::new(BIN), "guard")
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
+        .stdin(Stdio::null());
+        cmd
+    };
+    cmd.args(["-c", WITH_A_STRANGER, BIN, "guard", "--runtime-dir"])
+        .arg(sandbox.rt())
+        .arg("--")
+        .args(sandbox.serve_args(free_addr()));
+    Guard::spawn(cmd)
+}
+
+#[test]
+fn as_the_first_process_it_collects_what_it_did_not_start_and_keeps_the_end_of_its_server() {
+    let available = Command::new("unshare")
+        .args(AS_FIRST)
+        .arg("true")
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !available {
+        eprintln!(
+            "DID NOT RUN: this machine does not allow `unshare` of a user and process namespace"
+        );
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sandbox = Sandbox::new();
+    let mut unshare = with_a_stranger(&sandbox, true);
+    let guard = child_with(unshare.pid(), "guard");
+    let stranger = child_with(guard, "8");
+    sandbox.wait_ready(None);
+    let server = child_with(guard, "serve");
+    let engine = engine_of(&sandbox);
+    wait_until("the stranger to be collected", || {
+        state_of(stranger).is_none()
+    });
+
+    // The end of its own server is still its own to take; the engine is left to it, as to any first process.
+    send_signal(server, "-KILL");
+    unshare.wait_told("ended by signal 9; starting it again in 1s", 1, STARTUP);
+    let next = child_with(guard, "serve");
+    assert_ne!(next, server);
+    sandbox.wait_ready(None);
+    assert_eq!(engine_of(&sandbox), engine);
+    send_signal(engine, "-KILL");
+    wait_until("the engine to be collected", || state_of(engine).is_none());
+
+    send_signal(guard, "-TERM");
+    assert_eq!(
+        unshare.wait_exit(Duration::from_secs(30)),
+        Some(0),
+        "{}",
+        unshare.all()
+    );
+    sandbox.assert_no_process_left();
+}
+
+#[test]
+fn a_guard_that_is_not_the_first_process_collects_nothing_of_others() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sandbox = Sandbox::new();
+    let mut guard = with_a_stranger(&sandbox, false);
+    let stranger = child_with(guard.pid(), "8");
+    sandbox.wait_ready(None);
+    wait_until("the stranger to end", || state_of(stranger) == Some('Z'));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(state_of(stranger), Some('Z'), "{}", guard.all());
+    assert_eq!(guard.stop(), Some(0), "{}", guard.all());
     sandbox.assert_no_process_left();
 }
 
