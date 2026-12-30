@@ -22,8 +22,9 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 | --- | --- | --- | --- | --- |
 | C0 | all | design: cross review by the other provider, approval of the maintainer | none | in review |
 | C1 | S2, S3 | client core: modules, rights, settings file, record | item 2 | pending; delicate, Gemini |
-| C2 | S1, S4, S6, S7 | client: socket, queue, `workspace`, views and `session` | items 2, 4 | pending; delicate, Sonnet |
-| C3 | S5 | client: panic close | items 2, 4 | pending; delicate, Gemini |
+| C2a | S1, S6, S7 | client: one function for every change, queue in `logic`, socket, `client:/session` | items 2, 4 | pending; delicate, Sonnet |
+| C2b | S4 | client: `workspaces:`, `client:/window`, `client:/views` | item 2 | pending; delicate, Gemini |
+| C3 | S5 | client: panic close | items 2, 4 | pending; delicate, Sonnet |
 | C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | pending; bounded, Sonnet |
 | C5 | S8 | client: frame and tree | item 2 | pending; bounded, Gemini |
 | C6 | all | proofs with the real programs, verifier, close with the maintainer | none | pending |
@@ -36,3 +37,6 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
   - Activation: "Opción al arrancar (Recomendado)", which carried the new wording of `VISION.md` § Client decision, layer 3. Note: "Me supongo esta es la parte de seguridad agéntica que define el usuario.  Recuerda que toda configuración y seguridad debe ir diseñada desde ahora, indepenientemente de que pueda ser manipulable cuando llegue el diseño de nuestro Panel de Control para el UX/UI."
   - Panic close: "Solo con permiso aparte (Recomendado)". Note: "Todos los módulos en TickBrew deben tener permiso de lectura, escritura, ejecución (Como en UNIX) agéntica dada por el usuario, integra esto en el plan de diseño."
 - **L3 (2026-12-30), what the code says.** Window actions already go through one enum, `Action` (`crates/tickbrew-client/src/state.rs:132`), applied by `TickBrewApp::apply_action`; the panic close goes apart. `Clx::start` sends at once when the settings of the account ask for no confirmation (`crates/tickbrew-client/src/clx.rs`, `poll`), so an agent must not reach it as it is. The layer 3 of `VISION.md` speaks of gestures "through the same path as the mouse": read here as the same `Action`, never raw clicks.
+- **L4 (2026-12-30), the design reviewed by Gemini Neon, twice** (security; what the present code allows): 16 findings, many in both. Taken: rights of every operation of an `apply` and of `session`; the account named in the panic close, its random value of one use, and nobody cancels what another opened; rights checked when the request is applied; an invalid settings file closes everything; `views/<id>` as in its contract, and what a view shows in `client:/views`; operations for focus, tabs, theme, interval, filters and range; `dispatched` before acting; drags and read-only workspaces.
+  - Not taken: "a hidden window cannot answer". eframe 0.37 calls `App::logic` with the window hidden (`epi.rs:156-170`); C2a measures it on Wayland. Nor hiding the server address: the status bar always shows it (`ui/status_bar.rs`) and `parse_base` refuses credentials in it; the contradiction is solved the other way.
+  - Defects of today, seen in passing: `Action::FocusView` does not activate the tab (`state.rs:1265`), corrected in C2b; edits are accepted when `save_blocked` is true, corrected in C2a.
