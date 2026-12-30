@@ -20,7 +20,7 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
-| C0 | all | design: cross review by the other provider, approval of the maintainer | none | in review |
+| C0 | all | design: cross review by the other provider, approval of the maintainer | none | done (L4, L5, L6) |
 | C1 | S2, S3 | client core: modules, rights, settings file, record | item 2 | pending; delicate, Gemini |
 | C2a | S1, S6, S7 | client: one function for every change, queue in `logic`, socket, `client:/session` | items 2, 4 | pending; delicate, Sonnet |
 | C2b | S4 | client: `workspaces:`, `client:/window`, `client:/views` | item 2 | pending; delicate, Gemini |
@@ -41,3 +41,4 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
   - Not taken: "a hidden window cannot answer". eframe 0.37 calls `App::logic` with the window hidden (`epi.rs:156-170`); C2a measures it on Wayland. Nor hiding the server address: the status bar always shows it (`ui/status_bar.rs`) and `parse_base` refuses credentials in it; the contradiction is solved the other way.
   - Defects of today, seen in passing: `Action::FocusView` does not activate the tab (`state.rs:1265`), corrected in C2b; edits are accepted when `save_blocked` is true, corrected in C2a.
 - **L5 (2026-12-30), recheck of the points of L4**: 4 solved; the rest taken by simpler rules, read by the orchestrator without another review. The screen needs `r` on every module, because a chart, a notice or a result can show any of them; the document of the workspace needs only `r` on `workspace`; every `exec` has two lines in the record; the confirmation of an agent closes by itself; after an agent selects an account, the next CLX of a person asks for confirmation. Waits for the approval of the maintainer.
+- **L6 (2026-12-30), the design is approved** by options: "Sí, apruebo y empieza (Recomendado)", the confirmation of the next CLX after an agent selects an account included. Local work only: no publication and no demo run without asking.
