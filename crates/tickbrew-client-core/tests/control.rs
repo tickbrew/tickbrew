@@ -1940,6 +1940,8 @@ mod unix_tests {
         }
     }
 
+    /// Whether `/proc/locks` shows `pid` waiting for a `FLOCK` of `lock_path`. Only the inode and the process are
+    /// compared: the device of `/proc/locks` is the one of the filesystem, which on Btrfs is not the `st_dev` of the file.
     #[cfg(target_os = "linux")]
     fn lock_has_blocked_flock_waiter(lock_path: &std::path::Path, pid: u32) -> bool {
         use std::os::unix::fs::MetadataExt;
@@ -1947,9 +1949,6 @@ mod unix_tests {
         let Ok(meta) = fs::metadata(lock_path) else {
             return false;
         };
-        let dev = meta.dev();
-        let expected_maj = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-        let expected_min = (dev & 0xff) | ((dev >> 12) & !0xff);
         let expected_ino = meta.ino();
         let Ok(locks) = fs::read_to_string("/proc/locks") else {
             return false;
@@ -1981,25 +1980,8 @@ mod unix_tests {
             if arrow != "->" || kind != "FLOCK" || waiter_pid != pid_str {
                 return false;
             }
-            let mut id_parts = dev_ino.split(':');
-            let (Some(maj_s), Some(min_s), Some(ino_s), None) = (
-                id_parts.next(),
-                id_parts.next(),
-                id_parts.next(),
-                id_parts.next(),
-            ) else {
-                return false;
-            };
-            let Ok(maj) = u64::from_str_radix(maj_s, 16) else {
-                return false;
-            };
-            let Ok(min) = u64::from_str_radix(min_s, 16) else {
-                return false;
-            };
-            let Ok(ino) = ino_s.parse::<u64>() else {
-                return false;
-            };
-            maj == expected_maj && min == expected_min && ino == expected_ino
+            // `major:minor:inode`
+            dev_ino.rsplit(':').next().and_then(|ino| ino.parse().ok()) == Some(expected_ino)
         })
     }
 

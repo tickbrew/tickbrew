@@ -5,6 +5,7 @@ use egui::{
 
 use crate::{
     branding::paint_symbol,
+    control::ControlMark,
     rules::{
         BadgeTone, ENGINE_LINK_LOST_TOOLTIP, account_link_badge_with_engine,
         engine_restart_loss_text,
@@ -22,6 +23,7 @@ pub fn show(
     ui: &mut Ui,
     state: &AppState,
     theme: &Theme,
+    control: Option<&ControlMark>,
     actions: &mut Vec<Action>,
 ) -> Option<egui::Rect> {
     let mut clx_slot = None;
@@ -139,6 +141,11 @@ pub fn show(
 
                     // Account selector (fixed place to the left of the panic slot).
                     show_account_selector(ui, state, theme, actions);
+
+                    // What is left goes to the mark of the control channel.
+                    if let Some(mark) = control {
+                        show_control_mark(ui, theme, mark);
+                    }
                 });
             });
 
@@ -153,6 +160,36 @@ pub fn show(
             );
         });
     clx_slot
+}
+
+/// The mark of the control channel: whoever looks at the window knows that agents can reach it.
+fn show_control_mark(ui: &mut Ui, theme: &Theme, mark: &ControlMark) {
+    let (text, color, description) = match mark {
+        ControlMark::Open { agents } => (
+            format!("Control · {agents}"),
+            theme.colors.accent,
+            format!(
+                "Agent control open, {agents} connected agent{}",
+                if *agents == 1 { "" } else { "s" }
+            ),
+        ),
+        ControlMark::Refusing { cause } => (
+            format!("Control refused: {cause}"),
+            theme.colors.warning,
+            format!("Agent control refuses every request: {cause}"),
+        ),
+        ControlMark::Unavailable { cause } => (
+            format!("No control: {cause}"),
+            theme.colors.warning,
+            format!("Agent control unavailable: {cause}"),
+        ),
+    };
+    let response = ui.add(
+        egui::Label::new(RichText::new(text).font(theme.small_font()).color(color)).truncate(),
+    );
+    response
+        .widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), description.as_str()));
+    response.on_hover_text(description);
 }
 
 fn show_active_symbol_button(

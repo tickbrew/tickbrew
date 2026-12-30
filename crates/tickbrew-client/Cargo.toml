@@ -24,6 +24,9 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tz-syste
 rust_decimal = "1"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "process", "fs"] }
+
 [dev-dependencies]
 egui_kittest = "0.37"
 tempfile = "3"

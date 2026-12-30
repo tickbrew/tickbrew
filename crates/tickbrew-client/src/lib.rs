@@ -8,6 +8,7 @@ pub mod app;
 pub mod branding;
 pub mod clx;
 pub mod config;
+pub mod control;
 pub mod gateway;
 pub mod layout;
 pub mod rules;

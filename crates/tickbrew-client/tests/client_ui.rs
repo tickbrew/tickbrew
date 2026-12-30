@@ -3712,3 +3712,38 @@ fn unmovable_corrupt_workspace_keeps_blocking_saves() {
 
     std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+/// A workspace whose saving is blocked (a conflict on disk, a file that could not be read) takes no change: nothing
+/// that would be kept in memory only.
+#[test]
+fn a_workspace_that_cannot_be_saved_takes_no_change() {
+    let dir = TempDir::new().unwrap();
+    let mut state =
+        AppState::from_workspace_file(dir.path().join("main.json"), connected_config(None));
+    state.save_blocked = true;
+    let before = state.workspace.clone();
+
+    let mut app = TickBrewApp::with_state(state);
+    app.dispatch(Action::AddModule {
+        kind: "chart".to_owned(),
+    });
+
+    assert!(app.state().is_read_only());
+    assert_eq!(app.state().workspace, before);
+}
+
+#[test]
+fn a_read_only_workspace_keeps_its_interval() {
+    let dir = TempDir::new().unwrap();
+    let mut state =
+        AppState::from_workspace_file(dir.path().join("main.json"), connected_config(None));
+    state.save_blocked = true;
+    let before = state.interval.clone();
+
+    let mut app = TickBrewApp::with_state(state);
+    app.dispatch(Action::SetInterval {
+        interval: "1h".to_owned(),
+    });
+
+    assert_eq!(app.state().interval, before);
+}

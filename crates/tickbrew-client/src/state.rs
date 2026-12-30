@@ -8,7 +8,7 @@ use serde_json::json;
 use tickbrew_client_core::{
     AccountView, ArrangementNode, BarsView, EngineRestartLoss, EngineView, QuoteView, SplitAxis,
     View, WORKSPACE_SCHEMA, Workspace, WorkspaceFile, WorkspaceFileError, WorkspaceLoad,
-    WorkspaceOp,
+    WorkspaceOp, control::AgentName,
 };
 
 use crate::{
@@ -189,6 +189,13 @@ pub enum Action {
     DismissRestartNotice,
 }
 
+/// Who asks for a change: the person at the window, or an agent through the control channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Author {
+    User,
+    Agent(AgentName),
+}
+
 pub struct ConnectRequest {
     pub server: String,
     pub token: String,
@@ -265,6 +272,7 @@ pub struct AppState {
     pending_connect_token: Option<String>,
     connect_form_from_reconnect_failure: bool,
     pane_sizes: BTreeMap<String, (f32, f32)>,
+    agent_selected_account: bool,
 }
 
 impl std::fmt::Debug for AppState {
@@ -358,6 +366,7 @@ impl AppState {
             pending_connect_token: None,
             connect_form_from_reconnect_failure: false,
             pane_sizes: BTreeMap::new(),
+            agent_selected_account: false,
         }
     }
 
@@ -588,6 +597,19 @@ impl AppState {
             | (ConnectionState::Failed { server, .. }, _) => normalize_server(server) == target,
             _ => false,
         }
+    }
+
+    /// Whether a retry has something to do: the last attempt failed, and the address and token the window submitted
+    /// last are the ones of that attempt. What a person is writing in the connect form plays no part.
+    pub fn can_retry(&self) -> bool {
+        self.last_submitted_credentials()
+            .is_some_and(|(server, _)| self.can_retry_same_server(server))
+    }
+
+    /// True after an agent selected an account and until a person selects one: the next panic close of a person asks
+    /// for confirmation, whatever the settings of the account say.
+    pub fn agent_selected_account(&self) -> bool {
+        self.agent_selected_account
     }
 
     pub fn display_clock(&self) -> (jiff::tz::TimeZone, jiff::civil::Date) {
@@ -892,15 +914,28 @@ impl AppState {
             .map(|g| g.color.as_str())
     }
 
+    /// True when the workspace takes no change: it cannot be written, or what changed would never be saved.
     pub fn is_read_only(&self) -> bool {
-        self.workspace.schema > WORKSPACE_SCHEMA
+        self.save_blocked
+            || self.workspace.schema > WORKSPACE_SCHEMA
             || self
                 .workspace_file
                 .as_ref()
                 .is_some_and(WorkspaceFile::is_read_only)
     }
 
+    /// Applies an action of the person at the window.
     pub fn dispatch(&mut self, action: Action, now: Instant) -> DispatchOutcome {
+        self.dispatch_as(action, &Author::User, now)
+    }
+
+    /// Applies an action of `author`: the one function through which the window and the agents change the state.
+    pub fn dispatch_as(
+        &mut self,
+        action: Action,
+        author: &Author,
+        now: Instant,
+    ) -> DispatchOutcome {
         let mut outcome = DispatchOutcome::default();
         match action {
             Action::AddModule { kind } => {
@@ -1198,10 +1233,10 @@ impl AppState {
             }
 
             Action::SetInterval { interval } => {
-                self.interval = interval.clone();
                 if self.is_read_only() {
                     return outcome;
                 }
+                self.interval = interval.clone();
                 let ops: Vec<WorkspaceOp> = self
                     .workspace
                     .layout
@@ -1287,6 +1322,7 @@ impl AppState {
                 if !self.accounts.iter().any(|a| a.path == path) {
                     return outcome;
                 }
+                self.agent_selected_account = matches!(author, Author::Agent(_));
                 if self.selected_account.as_deref() == Some(path.as_str()) {
                     return outcome;
                 }
