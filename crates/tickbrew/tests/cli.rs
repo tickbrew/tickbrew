@@ -1200,6 +1200,8 @@ fn help_ends_quietly_with_exit_0_when_stdout_is_closed() {
         vec!["watch", "--help"],
         vec!["exec", "--help"],
         vec!["clx", "--help"],
+        vec!["engine-stop", "--help"],
+        vec!["engine-stop", "-h"],
     ] {
         let out = tickbrew(None, None, &args)
             .stdout(closed_stdout())
@@ -1209,6 +1211,32 @@ fn help_ends_quietly_with_exit_0_when_stdout_is_closed() {
         assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
         assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
     }
+}
+
+#[test]
+fn engine_stop_is_listed_and_its_help_says_its_options_and_exit_statuses() {
+    let help = |args: &[&str]| {
+        let out = run(&mut tickbrew(None, None, args));
+        assert_eq!(code(&out), 0, "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = help(&["engine-stop", "--help"]);
+    for needle in [
+        "usage: tickbrew engine-stop",
+        "--runtime-dir <dir>",
+        "--state-dir <dir>",
+        "--engine-socket <path>",
+        "SIGTERM",
+        "exit status:",
+        "0 the engine ended, or there was none",
+        "1 ",
+        "2 wrong arguments",
+    ] {
+        assert!(text.contains(needle), "help lacks {needle:?}: {text}");
+    }
+    assert!(help(&["--help"]).contains("engine-stop"));
+    assert!(help(&["serve", "--help"]).contains("tickbrew engine-stop"));
 }
 
 #[test]

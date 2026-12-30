@@ -15,8 +15,8 @@ use std::{
 use common::*;
 use serde_json::{Value, json};
 use tickbrew_proto::{
-    ClxAction, ClxOutcome, ClxResult, ClxTarget, ConversionRoute, ConversionStage, Custody,
-    EngineMessage, OrderEventKind, OrderStatus, PositionEventKind, PositionSide,
+    ClxAction, ClxOutcome, ClxResult, ClxTarget, CommandState, ConversionRoute, ConversionStage,
+    Custody, EngineMessage, OrderEventKind, OrderStatus, PositionEventKind, PositionSide,
     config::EngineConfig, encode_engine,
 };
 
@@ -488,6 +488,7 @@ impl Stub {
                             | "close_position"
                             | "panic_close"
                             | "set_account_settings"
+                            | "query_command"
                     )
                 ) {
                     let _ = ctx.send(value);
@@ -3022,8 +3023,30 @@ fn close_position_through_the_gateway_with_a_real_engine() {
     server.wait_order(alice, "SIM-001", ID_D, |o| o["state"] == "filled");
     let closed = next_position_update(&mut watch, |p| p["state"] == "closed");
     assert_eq!(closed["ts_opened"], reopened["ts_opened"]);
-    // Neither the duplicate nor a refused reuse was forwarded to the engine.
-    assert_eq!(lines_in(&server.command_log()), 4);
+    // Neither the duplicate nor a refused reuse was forwarded to the engine;
+    // the read of the unknown ID_C adds one read-only `query_command`.
+    let logged: Vec<(String, String)> = std::fs::read_to_string(server.command_log())
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            (
+                v["type"].as_str().unwrap().to_owned(),
+                v["command_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        logged,
+        vec![
+            ("submit_order".into(), ID_A.into()),
+            ("close_position".into(), ID_B.into()),
+            ("query_command".into(), ID_C.into()),
+            ("submit_order".into(), ID_C.into()),
+            ("close_position".into(), ID_D.into()),
+        ]
+    );
 }
 
 #[test]
@@ -3073,15 +3096,33 @@ fn close_position_checks_access_and_in_flight_orders_and_follows_engine_replies(
         watch.next_of_type("snapshot", Duration::from_secs(5))["order"],
         body["order"]
     );
-    let assert_conflict = || {
+    let assert_conflict = |stub: &mut Stub| {
         let (status, body) = server.post(&path, alice, &close(ID_B));
         assert_eq!(
             (status, body["error"]["code"].as_str()),
             (409, Some("conflict"))
         );
-        assert_eq!(server.get(&order_url(ID_B), Some(alice)).0, 404);
+        let (status, body) = std::thread::scope(|scope| {
+            let request = scope.spawn(|| server.get(&order_url(ID_B), Some(alice)));
+            let query = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(query["type"], "query_command");
+            assert_eq!(query["command_id"], ID_B);
+            assert_eq!(query["account"], "SIM-001");
+            stub.send(&EngineMessage::CommandStatus {
+                command_id: ID_B.into(),
+                account: "SIM-001".into(),
+                state: CommandState::NotReceived,
+                code: None,
+                message: None,
+            });
+            request.join().unwrap()
+        });
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (404, Some("not_received"))
+        );
     };
-    assert_conflict();
+    assert_conflict(&mut stub);
     assert_eq!(
         server.post(&path, alice, &close(&ID_A.to_uppercase())).0,
         200
@@ -3101,7 +3142,7 @@ fn close_position_checks_access_and_in_flight_orders_and_follows_engine_replies(
         watch.next_of_type("order_update", Duration::from_secs(5))["order"]["state"],
         "received"
     );
-    assert_conflict();
+    assert_conflict(&mut stub);
     for (kind, status, state) in [
         (
             OrderEventKind::Submitted,
@@ -3116,7 +3157,7 @@ fn close_position_checks_access_and_in_flight_orders_and_follows_engine_replies(
             watch.next_of_type("order_update", Duration::from_secs(5))["order"]["state"],
             state
         );
-        assert_conflict();
+        assert_conflict(&mut stub);
     }
     assert!(stub.commands.try_recv().is_err());
     stub.send(&stub_event(
@@ -3188,7 +3229,25 @@ fn close_position_partially_filled_blocks_a_second_command_but_allows_the_same_i
         body["error"]["message"],
         "another close of this position is in flight"
     );
-    assert_eq!(server.get(&order_url(ID_B), Some(alice)).0, 404);
+    let (status, body) = std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.get(&order_url(ID_B), Some(alice)));
+        let query = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(query["type"], "query_command");
+        assert_eq!(query["command_id"], ID_B);
+        assert_eq!(query["account"], "SIM-001");
+        stub.send(&EngineMessage::CommandStatus {
+            command_id: ID_B.into(),
+            account: "SIM-001".into(),
+            state: CommandState::NotReceived,
+            code: None,
+            message: None,
+        });
+        request.join().unwrap()
+    });
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (404, Some("not_received"))
+    );
     let (status, body) = server.post(&path, alice, &close(ID_A));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["order"], order);
@@ -4950,7 +5009,8 @@ fn restored_order_snapshot_is_owned_visible_and_cancelable_over_http() {
     let mut unconfigured = snapshot_value.clone();
     unconfigured["account"] = json!("SIM-999");
     unconfigured["command_id"] = json!(ID_D);
-    stub.send(&serde_json::from_value(unconfigured).unwrap());
+    let unconfigured_snapshot: EngineMessage = serde_json::from_value(unconfigured).unwrap();
+    stub.send(&unconfigured_snapshot);
     let snapshot = serde_json::from_value(snapshot_value).unwrap();
     stub.send(&snapshot);
     server.wait_order("dev-alice", "SIM-001", ID_A, |o| {
@@ -4970,29 +5030,77 @@ fn restored_order_snapshot_is_owned_visible_and_cancelable_over_http() {
         server.get(&orders_path("SIM-002"), Some("dev-bob")),
         (200, json!({"orders":[]}))
     );
-    let (status, body) = server.get(&order_url(ID_D), Some("dev-alice"));
+    let (status, body) = std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.get(&order_url(ID_D), Some("dev-alice")));
+        let query = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(query["type"], "query_command");
+        assert_eq!(query["command_id"], ID_D);
+        assert_eq!(query["account"], "SIM-001");
+        stub.send(&unconfigured_snapshot);
+        stub.send(&EngineMessage::CommandStatus {
+            command_id: ID_D.into(),
+            account: "SIM-999".into(),
+            state: CommandState::InProgress,
+            code: None,
+            message: None,
+        });
+        request.join().unwrap()
+    });
     assert_eq!(
         (status, body["error"]["code"].as_str()),
         (404, Some("not_found"))
+    );
+    let reply_text = body.to_string();
+    assert!(!reply_text.contains("SIM-999"), "{reply_text}");
+    assert!(!reply_text.contains("O-restored"), "{reply_text}");
+    let (list_status, list_after) = server.get(&orders_path("SIM-001"), Some("dev-alice"));
+    assert_eq!(list_status, 200);
+    assert_eq!(
+        list_after["orders"].as_array().unwrap().len(),
+        1,
+        "{list_after}"
     );
     // The valid snapshot follows the unconfigured snapshot on the same socket, so it is a processing barrier.
     for path in [
         order_url(ID_A),
         format!("{}/{}", orders_path("SIM-002"), ID_A),
     ] {
-        let expected = if path == order_url(ID_A) {
+        let is_sim1 = path == order_url(ID_A);
+        let expected_post = if is_sim1 {
             (403, Some("forbidden"))
         } else {
             (404, Some("not_found"))
         };
-        let (status, body) = server.get(&path, Some("dev-bob"));
-        assert_eq!((status, body["error"]["code"].as_str()), expected);
+        if is_sim1 {
+            let (status, body) = server.get(&path, Some("dev-bob"));
+            assert_eq!((status, body["error"]["code"].as_str()), expected_post);
+        } else {
+            let (status, body) = std::thread::scope(|scope| {
+                let request = scope.spawn(|| server.get(&path, Some("dev-bob")));
+                let query = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(query["type"], "query_command");
+                assert_eq!(query["command_id"], ID_A);
+                assert_eq!(query["account"], "SIM-002");
+                stub.send(&EngineMessage::CommandStatus {
+                    command_id: ID_A.into(),
+                    account: "SIM-002".into(),
+                    state: CommandState::NotReceived,
+                    code: None,
+                    message: None,
+                });
+                request.join().unwrap()
+            });
+            assert_eq!(
+                (status, body["error"]["code"].as_str()),
+                (404, Some("not_received"))
+            );
+        }
         for body in [
             json!({"op":"cancel","command_id":ID_C}),
             json!({"op":"modify","command_id":ID_B,"price":"99.50"}),
         ] {
             let (status, reply) = server.post(&path, "dev-bob", &body);
-            assert_eq!((status, reply["error"]["code"].as_str()), expected);
+            assert_eq!((status, reply["error"]["code"].as_str()), expected_post);
         }
     }
     assert!(stub.commands.try_recv().is_err());

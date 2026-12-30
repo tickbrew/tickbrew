@@ -65,6 +65,13 @@ what the engine reported.
   during startup, or an engine that is there and is not the one configured), and `1` for anything else (locks
   taken, port in use, an engine that cannot be taken back or ended, engine failure). See
   `docs/gateway-recovery.md` § The contract of a server that can be watched for the full health and exit contract.
+- `tickbrew engine-stop [--runtime-dir <dir>] [--state-dir <dir>] [--engine-socket <path>]`, with the defaults of
+  `serve`, stops in order an engine that was left without a server (`docs/engine-outlives-gateway.md` § The
+  Gateway). It takes the locks of `serve` and holds them until it ends, so no server starts or takes the engine
+  back meanwhile. It creates no state directory, sends SIGTERM only and never kills. Exit statuses: `0` the engine
+  ended, or there was none (one line on stdout); `1` a server runs there or is frozen (stop that one: SIGTERM stops
+  both), another program is using the engine, what listens cannot be signaled, or it did not end within 15 s of
+  SIGTERM; `2` wrong arguments, or a directory that `serve` refuses. With `1` and `2` the reason goes to stderr.
 - `tickbrew guard [-- <serve arguments>]` keeps one `serve` running by those statuses and that health socket; nothing
   depends on it. See `docs/gateway-recovery.md` § The guard.
 - The client only knows `server_url` and a token.
@@ -190,10 +197,12 @@ parameters follow the path.
 Also `GET /v1/whoami` → `{"user":"alice"}` (the same as reading `users:/me`).
 
 Errors are `{"error":{"code":"...","message":"..."}}` with codes `unauthenticated` (401), `forbidden` (403),
-`not_found` (404), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `expired` (409: the engine did
+`not_found` (404), `not_received` (404: the engine does not know of the queried order command on that account; carries
+optional integer nanoseconds `started_at` only for this code when the engine reported when it started — conclusive only
+for a command sent after that moment), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `expired` (409: the engine did
 not start an account's settings change in time; § Expiry), `settings_not_saved` (500:
 the engine could not save an account's settings; nothing changed), `engine_unavailable` (503: not forwarded, known not to
-have reached the engine).
+have reached the engine, or an on-demand order read could not get an answer from the engine).
 
 ## Namespace
 
@@ -303,9 +312,24 @@ only when the bid/ask reaches its price or trigger (`docs/client-core-contract.m
   submitted `order_type`. A local limit therefore behaves as market-if-touched and can fill beyond its price.
 
 ### `<account>/orders/<order command_id>`
-- read → `{"order":<order>}`; `404` `not_found` for an order this account does not have.
+- read → `{"order":<order>}` when this server already has the order. Otherwise, if `<order command_id>` is a valid
+  order command id (a UUID or `<uuid>.m`), the Gateway sends one read-only `query_command` over the live engine link
+  and waits at most 3 s (concurrent readers of the same id on the same account share one question; unanswered read
+  queries are bounded in flight):
+  - Engine answers with the order's snapshots → `200 {"order":<order>}`; from then on the order is listed, watchable,
+    cancelable and modifiable like any order that came by replay.
+  - Engine answers with no order (`refused` or `in_progress`) →
+    `200 {"command":{"command_id":"…","state":"refused","code":"…","message":"…"}}` or
+    `200 {"command":{"command_id":"…","state":"in_progress"}}`; nothing is invented or listed.
+  - Engine answers `not_received` (including for a command belonging to another account, which is answered exactly as
+    one that was not received) → `404 {"error":{"code":"not_received","message":"…","started_at":<u64>}}`
+    (`started_at` is omitted when the engine did not report it; conclusive only for a command sent after that moment).
+  - Non-command id or non-order command of this account known by this server (without asking), non-order command of
+    this account reported by the engine (`invalid_state`), or an answer naming another account → `404` `not_found`.
+  - Engine link down, query bound reached, or no answer in 3 s → `503` `engine_unavailable` (the command stays
+    `unknown` for the caller, never "not found").
 - watch → first `{"type":"snapshot","order":<order>}`, then `{"type":"order_update","order":<order>}` on every
-  change of the order; `404` `not_found` as for read.
+  change of the order; `404` `not_found` when this server does not have the order (never queries the engine).
 - exec `{"op":"cancel","command_id":"<uuid>"}` → `202 {"order":<order>,"command":<command>}`.
 - exec `{"op":"modify","command_id":"<uuid>","quantity":"5","price":"99.50"}` → `202 {"order":<order>,"command":<command>}`.
   An optional `stop_in_market` applies to this modify only.
@@ -845,7 +869,11 @@ is not supported in v1; an `https://` URL is a usage error).
   `3`; unreachable server or `503` `engine_unavailable` exits `4`; a lost reply or expired `--timeout` (default 10 s)
   after connecting prints `{"state":"unknown","path":"engine:/"}` on stdout and exits `5`.
 
-- `tickbrew read <path>`: `GET /v1/ns/<path>`; prints the JSON snapshot as one line.
+- `tickbrew read <path>`: `GET /v1/ns/<path>`; prints the JSON snapshot as one line on stdout and exits `0`. For
+  `<account>/orders/<command_id>`: `200` (`{"order":…}` or `{"command":…}`) prints that JSON line on stdout and exits
+  `0`; `404` (`not_received` with optional `started_at`, or `not_found`) prints the contract error JSON on stderr with
+  empty stdout and exits `3`; `503` (`engine_unavailable`) prints the contract error JSON on stderr with empty stdout
+  and exits `4`.
 - `tickbrew watch <path>`: WebSocket with subprotocols `tickbrew.v1, bearer.<token>`; prints one JSON line per
   message, flushed per line; prints the final `{"type":"closed",...}` message and exits.
 - `tickbrew exec <path> [<json>|-]`: `POST /v1/ns/<path>`; the body is the argument, or stdin for `-` or no argument.

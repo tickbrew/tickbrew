@@ -138,3 +138,35 @@ impl fmt::Display for ClientError {
 }
 
 impl std::error::Error for ClientError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_body_accepts_not_received_with_and_without_started_at() {
+        let with_started_at = br#"{"error":{"code":"not_received","message":"command was not received","started_at":1735500000000000000}}"#;
+        let parsed = ApiError::from_body(with_started_at);
+        assert_eq!(
+            parsed,
+            ApiError {
+                code: "not_received".into(),
+                message: "command was not received".into(),
+            }
+        );
+        assert_eq!(
+            ClientError::from_status(404, with_started_at),
+            ClientError::NotFound(parsed)
+        );
+
+        let without_started_at =
+            br#"{"error":{"code":"not_received","message":"command was not received"}}"#;
+        assert_eq!(
+            ApiError::from_body(without_started_at),
+            ApiError {
+                code: "not_received".into(),
+                message: "command was not received".into(),
+            }
+        );
+    }
+}

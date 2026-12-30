@@ -2278,17 +2278,33 @@ fn asking_blocks_ordinary_commands_accepts_panic_close_and_takes_back_loss_only_
         (st, body["error"]["code"].as_str()),
         (503, Some("engine_unavailable"))
     );
+    let (list_st, list_body) = http(
+        gw.addr,
+        "GET",
+        &format!("{SIM_BASE}/orders"),
+        "dev-alice",
+        None,
+    );
+    assert_eq!(list_st, 200, "{list_body}");
+    assert!(
+        list_body["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["command_id"] != ID_2),
+        "503 submit while asking must leave no record: {list_body}"
+    );
+    let (get_st, get_body) = http(
+        gw.addr,
+        "GET",
+        &format!("{SIM_BASE}/orders/{ID_2}"),
+        "dev-alice",
+        None,
+    );
     assert_eq!(
-        http(
-            gw.addr,
-            "GET",
-            &format!("{SIM_BASE}/orders/{ID_2}"),
-            "dev-alice",
-            None
-        )
-        .0,
-        404,
-        "503 submit while asking must leave no record"
+        (get_st, get_body["error"]["code"].as_str()),
+        (503, Some("engine_unavailable")),
+        "reading an unrecorded order id while asking must return 503, never 404: {get_body}"
     );
     let close_body = json!({"op": "close", "command_id": ID_3});
     assert_eq!(

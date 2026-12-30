@@ -158,6 +158,7 @@ mod tests {
         let engine = tickbrew_proto::config::EngineConfig::dev();
         let base = link::EngineInfo {
             run_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a".into(),
+            started_at: None,
             accounts: engine.account_infos(),
             instruments: engine.instrument_infos(),
         };

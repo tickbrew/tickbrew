@@ -38,6 +38,10 @@ impl Scope {
             .find(|(id, _)| id == wire)
             .map(|(_, path)| path.as_str())
     }
+
+    fn account_keys(&self) -> Vec<String> {
+        self.accounts.iter().map(|(_, path)| path.clone()).collect()
+    }
 }
 
 struct Pending {
@@ -312,7 +316,7 @@ impl ClxBook {
             }
             if scope.accounts.is_empty() {
                 // Reserve against submit, close, cancel and modify under the order book's command-id lock.
-                if !orders.reserve_clx(&key) {
+                if !orders.reserve_clx(&key, Vec::new()) {
                     return Err(conflict());
                 }
                 let reservation = Arc::new(Reservation {
@@ -336,7 +340,7 @@ impl ClxBook {
                     ));
                 }
                 EngineLinkState::Replaying => {
-                    if !orders.reserve_clx(&key) {
+                    if !orders.reserve_clx(&key, scope.account_keys()) {
                         return Err(conflict());
                     }
                     let (reply, receiver) = oneshot::channel();
@@ -376,7 +380,7 @@ impl ClxBook {
                     receiver
                 }
                 EngineLinkState::Asking | EngineLinkState::Live => {
-                    if !orders.reserve_clx(&key) {
+                    if !orders.reserve_clx(&key, scope.account_keys()) {
                         return Err(conflict());
                     }
                     let left = time_left(deadline, deadline_at);
@@ -1736,7 +1740,10 @@ mod tests {
         let error = timeout(WAIT, request).await.unwrap().unwrap().unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(lines.try_recv().is_err(), "sent past its deadline");
-        assert!(orders.reserve_clx("late"), "the id was not released");
+        assert!(
+            orders.reserve_clx("late", vec![ACCOUNT.into()]),
+            "the id was not released"
+        );
     }
 
     /// A panic close that waited gets what is left of its own deadline, not a whole one.

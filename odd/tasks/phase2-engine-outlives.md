@@ -21,8 +21,8 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 | V0 | S1 | design: cross review of the contract by the other provider | none | reviewed and corrected (L2, L3) |
 | V1 | S2 | engine: lifeline, signals, `hello`; the shared digest | items 3, 4 | done, Gemini (`c0f1066`) |
 | V2 | S2-S4 | `serve`: engine in a session of its own, stopped in order; find, take back and watch an engine that is not its child | items 3, 4 | done, Sonnet (`258993c`, `2181da0`) |
-| V3 | S4 | `tickbrew engine-stop` | items 3, 4 | pending |
-| V3b | S8 | Gateway: read an order of the previous server by its command | item 3 | in progress, Gemini |
+| V3 | S4 | `tickbrew engine-stop` | items 3, 4 | written, Sonnet (`9f077ce`); corrections in progress |
+| V3b | S8 | Gateway: read an order of the previous server by its command | item 3 | done, Gemini (`d79f01c`, `379ff1e`, `6c0b49d`) |
 | V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | pending |
 | V5 | S6, S7 | `tickbrew engine-config`, examples and proofs of the whole | none | pending |
 | V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | pending |
@@ -49,3 +49,9 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
   compared by its own name), given to the writer of V3, who works in the same file.
   - Without a test of its own, said by the writer: a child that survives SIGKILL, a passing I/O error of the path of the settings file, and a process that ends right before the kill.
   - The tests of `crates/tickbrew` that start processes take turns (`FORKS`): `--lib` failed 41 of 200 runs before and 0 of 400 after.
+- **L8 (2026-12-29), V3b written and reviewed** (`d79f01c`, Gemini; review by a Sonnet sub-agent: 0 blockers, 2 majors, 3 minors, all taken in `379ff1e`). The first major: the code of the answer told that a command existed in another account. The Gateway answered by itself for the ids it knew; now it asks the engine, which already answers
+  `not_received` for another account. The recheck of the majors found one that this correction had brought: a waiting read could take the refusal of a panic close, of the cancel of an external order or of a change of settings with the same id. Corrected in `6c0b49d`, by a rule: an error answers a read only when this server does not know the id in
+  any form, and an own command that is not an order is `not_found` without asking. This last batch was read by the orchestrator, without a third review.
+  - Four older tests of `e2e.rs` read an unknown id against an engine that did not answer; they answer now.
+- **L9 (2026-12-29), V3 written and reviewed** (`9f077ce`, Sonnet high). Suite: 1887 passed, 0 failed, Valkey 12 of 12. Review by Neon: 1 blocker, 2 majors, 4 minors, all accepted. The blocker came from the prompt of the orchestrator: a listener that did not say `hello` got SIGTERM when the settings file was held, which proves neither that it is
+  that engine nor that it has no server with `--no-spawn-engine`. Now only what said `hello` is signaled (contract, § The Gateway); a frozen engine is named and left to a person.

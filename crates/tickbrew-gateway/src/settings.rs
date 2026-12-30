@@ -79,7 +79,7 @@ impl SettingsBook {
         };
         // With the longest `expires_at` there is: what cannot be written is refused before the id is reserved.
         encode(u64::MAX)?;
-        if !orders.reserve_settings(id) {
+        if !orders.reserve_settings(id, &account.key) {
             return Err(ApiError::conflict(
                 "command_id is already in use for another command",
             ));
@@ -187,16 +187,8 @@ impl SettingsBook {
                 let error = match code {
                     "unknown_account" => ApiError::not_found(message),
                     "invalid_state" => ApiError::conflict(message),
-                    "expired" => ApiError {
-                        status: StatusCode::CONFLICT,
-                        code: "expired",
-                        message: message.into(),
-                    },
-                    "settings_not_saved" => ApiError {
-                        status: StatusCode::INTERNAL_SERVER_ERROR,
-                        code: "settings_not_saved",
-                        message: message.into(),
-                    },
+                    "expired" => ApiError::expired(message),
+                    "settings_not_saved" => ApiError::settings_not_saved(message),
                     _ => ApiError::invalid(message),
                 };
                 self.complete(id, Err(error))

@@ -56,14 +56,14 @@ a later start of the engine needs it.
 - **Stop.** SIGTERM or SIGINT to `serve`: it stops serving, sends SIGTERM to its engine and waits up to 15 s; after that it kills it, if it can prove which one it is, and says so. It ends with `0`, or with `1` naming the process that is left.
 - **A failure of `serve` by itself**: before it is `ready`, a port in use for instance, it stops in order the engine it had just started and leaves alive one it took back. After that it leaves the engine alive in both cases: nobody asked it to stop.
 - `tickbrew engine-stop [--runtime-dir <dir>] [--state-dir <dir>] [--engine-socket <path>]`, with the defaults of `serve`, stops in order an engine that has no Gateway. It takes the locks of `serve` and holds them to the end, so no server can start or take the engine back meanwhile; taken, a server
-  runs or is frozen, and that one is to be stopped. It waits up to 15 s until nobody listens and the settings file is free, also when the engine was already closing. `0`: it ended, or there was none; `1`: a server is there, or it did not end in time; `2`: wrong arguments. It kills nothing.
+  runs or is frozen, and that one is to be stopped. It waits up to 15 s until nobody listens and the settings file is free, also when the engine was already closing. `0`: it ended, or there was none; `1`: a server is there, it is the engine of another client, or it did not end in time; `2`: wrong arguments. It kills nothing, and signals only what said `hello`: a frozen engine is named and left to a person.
 - The health line gains `"engine_outlives": true` once its engine is one that does, and never while it says `stopping`. `--no-spawn-engine` neither takes back nor stops: it works as today and does not say it.
 
 ### An order of the previous server
 
 A server that starts knows nothing of the commands that the previous one sent, and the replay of the engine brings only the orders at work. So a client that was told `unknown` could not learn how a filled, refused or lost order ended.
 
-- `read` of `<account>/orders/<command_id>`, for a command that this server does not have, asks the engine with the `query_command` of today. It is a read: the same right, the same account, nothing sent to the venue. A command of another account is answered as one that does not exist.
+- `read` of `<account>/orders/<command_id>`, for a command that this server does not have, asks the engine with the `query_command` of today. It is a read: the same right, the same account, nothing sent to the venue. A command of another account is answered exactly as one that was not received.
 - The engine answers with the state of the order: `{"order":…}` as today, and it is listed from then on as if this server had sent it.
 - It answers with no order, because it refused the command or has not made the order yet: `{"command":{"command_id","state","code","message"}}`, with `state` `refused` or `in_progress`. The engine does not keep the fields of that order, so none is invented and nothing is listed.
 - Not received: `404`, `{"error":{"code":"not_received","message","started_at"}}` with the `started_at` of the engine. It is conclusive only for a command sent after that moment; an older engine may have received it. An engine that did not say when it started: the field is absent and nothing is conclusive.

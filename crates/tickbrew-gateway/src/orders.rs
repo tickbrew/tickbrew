@@ -570,8 +570,10 @@ struct Inner {
     /// Lower-case `command_id` of a cancel or modify -> (its order, its place in the order's `commands`).
     by_sub_command: HashMap<String, (usize, usize)>,
     // CLX command ids share the order command namespace, independently of the bounded reply cache.
-    clx_ids: HashSet<String>,
-    settings_ids: HashSet<String>,
+    /// Lower-case `command_id` of a panic close -> account keys in its scope.
+    clx_ids: HashMap<String, Vec<String>>,
+    /// Lower-case `command_id` of a settings update -> its account key.
+    settings_ids: HashMap<String, String>,
     /// Lower-case `command_id` of an external-order cancel -> `(account_key, order_id)`.
     external_cancel_ids: HashMap<String, (String, String)>,
     /// Legs of the `netting_plan` lines received so far of a plan still incomplete.
@@ -586,6 +588,7 @@ struct Inner {
 pub(crate) struct QueryAnswer {
     pub command_id: String,
     pub is_simulated: bool,
+    pub from_read: bool,
     pub plans: Vec<EngineMessage>,
     pub conversions: Vec<EngineMessage>,
     pub live_before: Vec<(EngineMessage, Option<NewOrder>)>,
@@ -747,7 +750,14 @@ impl Inner {
         reduce_only: bool,
     ) -> Option<Order> {
         let market_key = key(market_command_id);
-        if self.by_command.contains_key(&market_key) {
+        if let Some(&market_idx) = self.by_command.get(&market_key) {
+            let stop_id = self.orders[stop].command_id.clone();
+            if self.orders[stop].converted_to.is_none() {
+                self.orders[stop].converted_to = Some(market_command_id.to_owned());
+            }
+            if self.orders[market_idx].converted_from.is_none() {
+                self.orders[market_idx].converted_from = Some(stop_id);
+            }
             return None;
         }
         let from = &mut self.orders[stop];
@@ -1139,8 +1149,8 @@ impl Inner {
         target: Option<&VirtualTarget>,
     ) -> Option<Submitted> {
         if self.by_sub_command.contains_key(key)
-            || self.clx_ids.contains(key)
-            || self.settings_ids.contains(key)
+            || self.clx_ids.contains_key(key)
+            || self.settings_ids.contains_key(key)
             || self.external_cancel_ids.contains_key(key)
         {
             return Some(Submitted::Conflict);
@@ -1166,8 +1176,8 @@ impl OrderBook {
                 orders: Vec::new(),
                 by_command: HashMap::new(),
                 by_sub_command: HashMap::new(),
-                clx_ids: HashSet::new(),
-                settings_ids: HashSet::new(),
+                clx_ids: HashMap::new(),
+                settings_ids: HashMap::new(),
                 external_cancel_ids: HashMap::new(),
                 plan_legs: HashMap::new(),
                 early: HashMap::new(),
@@ -1230,31 +1240,35 @@ impl OrderBook {
     }
 
     /// Reserve a previously unused CLX id atomically against all order commands and other CLX ids.
-    pub(crate) fn reserve_clx(&self, id: &str) -> bool {
+    pub(crate) fn reserve_clx(&self, id: &str, accounts: Vec<String>) -> bool {
         let mut inner = self.lock();
         let id = key(id);
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
-            || inner.settings_ids.contains(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
             || inner.external_cancel_ids.contains_key(&id)
         {
             return false;
         }
-        inner.clx_ids.insert(id)
+        inner.clx_ids.insert(id, accounts);
+        true
     }
 
     /// Settings ids remain reserved for the command registry's lifetime, including unknown outcomes.
-    pub(crate) fn reserve_settings(&self, id: &str) -> bool {
+    pub(crate) fn reserve_settings(&self, id: &str, account: &str) -> bool {
         let mut inner = self.lock();
         let id = key(id);
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
-            || inner.clx_ids.contains(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
             || inner.external_cancel_ids.contains_key(&id)
         {
             return false;
         }
-        inner.settings_ids.insert(id)
+        inner.settings_ids.insert(id, account.to_owned());
+        true
     }
 
     /// Checks whether `id` is already present in the shared command-id registry before reserving it.
@@ -1275,8 +1289,8 @@ impl OrderBook {
         }
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
-            || inner.clx_ids.contains(&id)
-            || inner.settings_ids.contains(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
         {
             return Some(ExternalCancelReservation::Conflict);
         }
@@ -1301,8 +1315,8 @@ impl OrderBook {
         }
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
-            || inner.clx_ids.contains(&id)
-            || inner.settings_ids.contains(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
         {
             return ExternalCancelReservation::Conflict;
         }
@@ -1416,6 +1430,45 @@ impl OrderBook {
         (inner.orders[idx].account == account).then(|| inner.orders[idx].clone())
     }
 
+    /// Account key owning `command_id` if an order with that command id is in the book.
+    pub(crate) fn order_account(&self, command_id: &str) -> Option<String> {
+        let inner = self.lock();
+        let idx = *inner.by_command.get(&key(command_id))?;
+        Some(inner.orders[idx].account.clone())
+    }
+
+    /// Whether `command_id` is recorded as a non-order command (cancel, modify, panic close,
+    /// settings, or external-order cancel) belonging to `account`.
+    pub(crate) fn is_non_order_command_of_account(&self, account: &str, command_id: &str) -> bool {
+        let inner = self.lock();
+        let id = key(command_id);
+        inner
+            .by_sub_command
+            .get(&id)
+            .is_some_and(|&(idx, _)| inner.orders[idx].account == account)
+            || inner
+                .clx_ids
+                .get(&id)
+                .is_some_and(|accounts| accounts.iter().any(|a| a == account))
+            || inner.settings_ids.get(&id).is_some_and(|a| a == account)
+            || inner
+                .external_cancel_ids
+                .get(&id)
+                .is_some_and(|(a, _)| a == account)
+    }
+
+    /// Whether `command_id` is known by this server in any form (order or non-order command,
+    /// of any account).
+    pub(crate) fn knows_command(&self, command_id: &str) -> bool {
+        let inner = self.lock();
+        let id = key(command_id);
+        inner.by_command.contains_key(&id)
+            || inner.by_sub_command.contains_key(&id)
+            || inner.clx_ids.contains_key(&id)
+            || inner.settings_ids.contains_key(&id)
+            || inner.external_cancel_ids.contains_key(&id)
+    }
+
     /// Subscribes to one order and snapshots it under the same lock as its updates.
     pub fn order_snapshot_and_subscribe(
         &self,
@@ -1458,8 +1511,8 @@ impl OrderBook {
         }
         let id_key = key(command_id);
         if inner.by_command.contains_key(&id_key)
-            || inner.clx_ids.contains(&id_key)
-            || inner.settings_ids.contains(&id_key)
+            || inner.clx_ids.contains_key(&id_key)
+            || inner.settings_ids.contains_key(&id_key)
             || inner.external_cancel_ids.contains_key(&id_key)
         {
             return Dispatched::Conflict;
@@ -1732,6 +1785,63 @@ impl OrderBook {
             }
         }
 
+        let existed_before = inner.by_command.contains_key(&key(&answer.command_id));
+        let max_snap_ts = answer
+            .snapshots
+            .iter()
+            .filter_map(|(msg, _)| match msg {
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    ts_event,
+                    ..
+                } if command_id.eq_ignore_ascii_case(&answer.command_id) => Some(*ts_event),
+                _ => None,
+            })
+            .max();
+
+        // When a queried order is not yet in `OrderBook` and carries a netting plan or multiple
+        // child snapshots (or a stopped netting status), seed a non-terminal base record first so
+        // `apply_plan` and multi-leg pre-seeding work without a first `filled` leg prematurely
+        // ending the record.
+        if !existed_before {
+            let matching_snaps: Vec<(&EngineMessage, &NewOrder)> = answer
+                .snapshots
+                .iter()
+                .filter_map(|(msg, reported)| match (msg, reported) {
+                    (EngineMessage::OrderSnapshot { command_id, .. }, Some(seed))
+                        if command_id.eq_ignore_ascii_case(&answer.command_id) =>
+                    {
+                        Some((msg, seed))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let distinct_legs: HashSet<&str> = matching_snaps
+                .iter()
+                .filter_map(|(msg, _)| match msg {
+                    EngineMessage::OrderSnapshot {
+                        client_order_id, ..
+                    } if !client_order_id.is_empty() => Some(client_order_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let needs_netting_seed = !matching_snaps.is_empty()
+                && (!answer.plans.is_empty()
+                    || distinct_legs.len() >= 2
+                    || (!distinct_legs.is_empty() && answer_stopped.is_some()));
+            if needs_netting_seed {
+                let first_seed = matching_snaps[0].1;
+                let mut seeded = first_seed.clone().into_order(HistoryEntry {
+                    state: State::Working,
+                    ts_gateway: None,
+                    ts_event: None,
+                });
+                seeded.run_id = inner.current_run_id.clone();
+                let idx = inner.insert_order(seeded);
+                changed.push(idx);
+            }
+        }
+
         // When no `netting_plan` accompanies multiple child snapshots, or a single child snapshot
         // with a stopped `netting_status` (for example after a restart with `cache_database`),
         // pre-seed the leg table so applying a `filled` leg never temporarily marks the record
@@ -1814,17 +1924,62 @@ impl OrderBook {
         for msg in &answer.plans {
             run_step(&mut inner, msg, None);
         }
-        for msg in &answer.conversions {
-            run_step(&mut inner, msg, None);
-        }
-        for (msg, reported) in answer.live_before {
-            run_step(&mut inner, &msg, reported);
-        }
-        for (msg, reported) in answer.snapshots {
-            run_step(&mut inner, &msg, reported);
-        }
-        for msg in &answer.netting_statuses {
-            run_step(&mut inner, msg, None);
+        if existed_before {
+            for msg in &answer.conversions {
+                run_step(&mut inner, msg, None);
+            }
+            for (msg, reported) in answer.live_before {
+                run_step(&mut inner, &msg, reported);
+            }
+            for (msg, reported) in answer.snapshots {
+                run_step(&mut inner, &msg, reported);
+            }
+            for msg in &answer.netting_statuses {
+                run_step(&mut inner, msg, None);
+            }
+        } else {
+            if answer.conversions.is_empty() {
+                for (msg, reported) in answer.snapshots {
+                    run_step(&mut inner, &msg, reported);
+                }
+            } else {
+                let mut rest = Vec::new();
+                for (msg, reported) in answer.snapshots {
+                    let is_primary = matches!(
+                        &msg,
+                        EngineMessage::OrderSnapshot { command_id, .. }
+                            if command_id.eq_ignore_ascii_case(&answer.command_id)
+                    );
+                    if is_primary {
+                        run_step(&mut inner, &msg, reported);
+                    } else {
+                        rest.push((msg, reported));
+                    }
+                }
+                for msg in &answer.conversions {
+                    run_step(&mut inner, msg, None);
+                }
+                for (msg, reported) in rest {
+                    run_step(&mut inner, &msg, reported);
+                }
+            }
+            for msg in &answer.netting_statuses {
+                run_step(&mut inner, msg, None);
+            }
+            for (msg, reported) in answer.live_before {
+                let keep = match &msg {
+                    EngineMessage::OrderEvent {
+                        status, ts_event, ..
+                    } => {
+                        State::from(*status).is_terminal()
+                            || max_snap_ts.is_none_or(|snap_ts| *ts_event >= snap_ts)
+                    }
+                    _ => true,
+                };
+                if keep {
+                    run_step(&mut inner, &msg, reported);
+                }
+            }
         }
         for (msg, reported) in answer.live_during {
             run_step(&mut inner, &msg, reported);
@@ -1896,7 +2051,7 @@ impl OrderBook {
                         }
                     }
                 }
-                tickbrew_proto::CommandState::Refused => {
+                tickbrew_proto::CommandState::Refused if !answer.from_read => {
                     let code = answer
                         .code
                         .and_then(|c| serde_json::to_value(c).ok())
@@ -1921,7 +2076,7 @@ impl OrderBook {
                         }
                     }
                 }
-                tickbrew_proto::CommandState::NotReceived => {
+                tickbrew_proto::CommandState::NotReceived if !answer.from_read => {
                     let still_unknown = inner.orders[idx].listed
                         && (inner.orders[idx].state == State::Unknown
                             || inner.orders[idx].netting.as_ref().is_some_and(|n| {
@@ -1962,6 +2117,8 @@ impl OrderBook {
                         // cTrader + new run_id: stays listed as `unknown`, keeping its original `run_id`.
                     }
                 }
+                tickbrew_proto::CommandState::Refused
+                | tickbrew_proto::CommandState::NotReceived => {}
             }
         }
 
@@ -2270,8 +2427,8 @@ impl Inner {
                 };
                 let id = key(command_id);
                 if self.by_sub_command.contains_key(&id)
-                    || self.clx_ids.contains(&id)
-                    || self.settings_ids.contains(&id)
+                    || self.clx_ids.contains_key(&id)
+                    || self.settings_ids.contains_key(&id)
                     || self.external_cancel_ids.contains_key(&id)
                 {
                     eprintln!("ignored order_snapshot {command_id}: command id is reserved");
@@ -2286,6 +2443,16 @@ impl Inner {
                         return (Vec::new(), Vec::new());
                     }
                     if self.orders[idx].state.is_terminal() {
+                        return (Vec::new(), Vec::new());
+                    }
+                    if self.orders[idx].state != State::Unknown
+                        && self.orders[idx]
+                            .history
+                            .iter()
+                            .filter_map(|h| h.ts_event)
+                            .max()
+                            .is_some_and(|t| *ts_event < t)
+                    {
                         return (Vec::new(), Vec::new());
                     }
                     if self.orders[idx].state != state {
@@ -2875,7 +3042,7 @@ mod tests {
             ),
             Dispatched::New(_, _)
         ));
-        assert!(book.reserve_clx("panic"));
+        assert!(book.reserve_clx("panic", vec!["SIM-001".into()]));
         let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
         let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
         for id in ["AA", "CANCEL", "MODIFY", "PANIC"] {
@@ -3287,7 +3454,7 @@ mod tests {
     fn settings_id_cannot_be_used_for_cancel() {
         let book = OrderBook::new(Hub::default());
         working(&book);
-        assert!(book.reserve_settings("SET"));
+        assert!(book.reserve_settings("SET", "SIM-001"));
         let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
         assert!(matches!(cancel(&book, "set"), Dispatched::Conflict));
         assert_eq!(
@@ -3300,7 +3467,7 @@ mod tests {
     fn settings_id_cannot_be_used_for_modify() {
         let book = OrderBook::new(Hub::default());
         working(&book);
-        assert!(book.reserve_settings("SET"));
+        assert!(book.reserve_settings("SET", "SIM-001"));
         let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
         assert!(matches!(modify(&book, "set"), Dispatched::Conflict));
         assert_eq!(
@@ -3313,7 +3480,7 @@ mod tests {
     fn settings_id_cannot_be_used_for_close() {
         let book = OrderBook::new(Hub::default());
         book.set_link_up();
-        assert!(book.reserve_settings("SET"));
+        assert!(book.reserve_settings("SET", "SIM-001"));
         assert!(matches!(
             book.submit(NewOrder {
                 closes_position: Some("P-1".into()),
@@ -3328,7 +3495,7 @@ mod tests {
     fn settings_id_snapshot_is_ignored_without_publishing() {
         let book = OrderBook::new(Hub::default());
         let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
-        assert!(book.reserve_settings("SET"));
+        assert!(book.reserve_settings("SET", "SIM-001"));
         restore(&book, &restored_snapshot("set"), Some("SIM-001"));
         assert!(book.orders_of("SIM-001").is_empty());
         assert!(rx.try_recv().is_err());

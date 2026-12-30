@@ -35,11 +35,11 @@ use tokio::{
 };
 
 /// How long an engine that is starting, closing or busy with another client is waited for.
-const ENGINE_WAIT: Duration = Duration::from_secs(15);
+pub(crate) const ENGINE_WAIT: Duration = Duration::from_secs(15);
 /// How long a listener on the engine socket has to say `hello`.
-const HELLO_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const HELLO_WAIT: Duration = Duration::from_secs(5);
 /// Between two looks at an engine that is waited for.
-const SEARCH_PAUSE: Duration = Duration::from_millis(100);
+pub(crate) const SEARCH_PAUSE: Duration = Duration::from_millis(100);
 
 const USAGE: &str =
     "usage: tickbrew serve [--listen <addr>] [--static-dir <dir>] [--config <file>]
@@ -64,7 +64,7 @@ const USAGE: &str =
 
 The engine outlives a server that dies or freezes: the next serve on the same directories takes it back when
 its version and configuration are the ones asked for, and ends with 2 when they are not. SIGTERM or SIGINT
-stops the server and its engine.";
+stops the server and its engine. `tickbrew engine-stop` stops an engine that is left without a server.";
 
 #[derive(Debug)]
 struct Options {
@@ -246,16 +246,28 @@ pub fn main(args: Vec<OsString>) -> i32 {
     }
 }
 
-/// Creates (or validates) a private runtime directory: mode 0700, owned by the caller, not a symlink.
-pub(crate) fn private_dir(path: &Path) -> anyhow::Result<()> {
-    // lstat follows a symlink with a trailing slash. Preserve non-UTF-8 paths and root.
+/// lstat follows a symlink with a trailing slash. Preserves non-UTF-8 paths and root.
+fn without_trailing_slashes(path: &Path) -> &Path {
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
     let mut end = bytes.len();
     while end > 1 && bytes[end - 1] == b'/' {
         end -= 1;
     }
-    let path = Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]));
+    Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]))
+}
+
+/// [`private_dir`] for a directory that is not to be created: one that is missing is left so.
+pub(crate) fn private_dir_if_present(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(without_trailing_slashes(path)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => private_dir(path),
+    }
+}
+
+/// Creates (or validates) a private runtime directory: mode 0700, owned by the caller, not a symlink.
+pub(crate) fn private_dir(path: &Path) -> anyhow::Result<()> {
+    let path = without_trailing_slashes(path);
     match std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -289,7 +301,10 @@ pub(crate) fn program_path(exe: PathBuf) -> PathBuf {
 }
 
 /// Resolve from supplied values, so tests never consult or mutate the user's environment.
-fn resolve_state_dir(xdg: Option<OsString>, home: Option<OsString>) -> anyhow::Result<PathBuf> {
+pub(crate) fn resolve_state_dir(
+    xdg: Option<OsString>,
+    home: Option<OsString>,
+) -> anyhow::Result<PathBuf> {
     if let Some(base) = xdg.filter(|base| Path::new(base).is_absolute()) {
         return Ok(PathBuf::from(base).join("tickbrew"));
     }
@@ -303,7 +318,7 @@ fn resolve_state_dir(xdg: Option<OsString>, home: Option<OsString>) -> anyhow::R
 }
 
 /// Locks `<dir>/serve.lock`: one serve per runtime directory.
-fn lock_runtime_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
+pub(crate) fn lock_runtime_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
     lock_file(&dir.join("serve.lock"), || {
         format!(
             "another tickbrew serve is already running on runtime directory {}",
@@ -317,7 +332,10 @@ fn lock_runtime_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
 ///
 /// Returns `None` when that path is the runtime directory's own `serve.lock` (`--engine-socket <dir>/serve`):
 /// that lock is already held by this serve and covers the socket.
-fn lock_engine_socket(socket: &Path, runtime_dir: &Path) -> anyhow::Result<Option<std::fs::File>> {
+pub(crate) fn lock_engine_socket(
+    socket: &Path,
+    runtime_dir: &Path,
+) -> anyhow::Result<Option<std::fs::File>> {
     let lock_path = lock_path_for(socket);
     if resolve_path(&lock_path) == resolve_path(&runtime_dir.join("serve.lock")) {
         return Ok(None);
@@ -717,9 +735,11 @@ async fn fail_engine(supervisor: Option<EngineSupervisor>) {
 
 /// The digest an engine started now would say: from the same arguments, and the configuration it would read.
 fn configured_digest(args: &Args, spec: &SpawnSpec, config: &Config) -> anyhow::Result<String> {
+    // A file that exists is compared by its canonical path, so that a link to it is seen as the file it is.
+    let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| resolve_path(path));
     let text = match &args.config {
         // The file `serve` writes, however it is named, is not read: what is in it is about to be replaced.
-        Some(path) if resolve_path(path) != resolve_path(&spec.engine_config) => {
+        Some(path) if resolved(path) != resolved(&spec.engine_config) => {
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
         }
         _ => config.engine_config_json(),
@@ -743,6 +763,44 @@ fn differences(identity: &EngineIdentity, digest: &str) -> Vec<&'static str> {
     differs
 }
 
+/// What one question to the engine socket found. What carries the connection that asked keeps it open.
+pub(crate) enum Found {
+    /// Nobody listens.
+    Nobody,
+    /// Somebody listens and takes no connection: its queue is full.
+    Full,
+    /// No connection, or no first line on it, within [`HELLO_WAIT`]: a frozen one. Who listens is here when
+    /// the connection was made.
+    Silent(Option<(ForeignProcess, UnixStream)>),
+    /// Who listens and what it said first.
+    Said(ForeignProcess, UnixStream, Greeting),
+    /// Who listens could not be held.
+    Unheld(HoldError),
+    /// Whose it is cannot be asked.
+    Denied(std::io::Error),
+}
+
+/// Connects to the engine socket, holds the process that listens and reads its first line. Nothing is sent.
+pub(crate) async fn ask_engine(socket: &Path) -> Found {
+    let stream = match tokio::time::timeout(HELLO_WAIT, UnixStream::connect(socket)).await {
+        Err(_) => return Found::Silent(None),
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => return Found::Denied(e),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => return Found::Full,
+        Ok(Err(_)) => return Found::Nobody,
+    };
+    let process = match ForeignProcess::of_listener(socket, &stream).await {
+        Ok(process) => process,
+        Err(e) => return Found::Unheld(e),
+    };
+    let mut reader = BufReader::new(stream);
+    let greeting = tokio::time::timeout(HELLO_WAIT, read_greeting(&mut reader)).await;
+    match greeting {
+        Ok(greeting) => Found::Said(process, reader.into_inner(), greeting),
+        Err(_) => Found::Silent(Some((process, reader.into_inner()))),
+    }
+}
+
 /// Looks for an engine that is already there (`docs/engine-outlives-gateway.md` § The Gateway). `None`: there
 /// is none and one is to be started. Nothing is signaled and nothing is written.
 async fn find_engine(
@@ -764,89 +822,84 @@ async fn find_engine(
     let deadline = Instant::now() + ENGINE_WAIT;
     let mut full_since = None;
     loop {
-        let connected = tokio::time::timeout(HELLO_WAIT, UnixStream::connect(socket)).await;
+        let found = ask_engine(socket).await;
         // A queue that was full and takes a connection again is timed from the start the next time.
-        if !matches!(&connected, Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock) {
+        if !matches!(found, Found::Full) {
             full_since = None;
         }
-        let waiting_for = match connected {
-            Err(_) => return Err(frozen()),
-            Ok(Ok(stream)) => match ForeignProcess::of_listener(socket, &stream).await {
-                Ok(process) => {
-                    let mut reader = BufReader::new(stream);
-                    let greeting = tokio::time::timeout(HELLO_WAIT, read_greeting(&mut reader))
-                        .await
-                        .map_err(|_| frozen())?;
-                    match greeting {
-                        Greeting::Hello(identity) => {
-                            let unknown = || {
-                                format!(
-                                    "cannot tell whether the engine on {} is the one configured here",
-                                    socket.display()
-                                )
-                            };
-                            let args = args.as_ref().map_err(|e| {
-                                ServeError::Permanent(anyhow!("{e}").context(unknown()))
-                            })?;
-                            let digest = configured_digest(args, spec, config)
-                                .with_context(unknown)
-                                .map_err(classify_permanent_or_io)?;
-                            let differs = differences(&identity, &digest);
-                            if !differs.is_empty() {
-                                return Err(ServeError::Permanent(anyhow!(
-                                    "the engine on {} is not the one configured here (differs: {}); it is \
-                                     left as it is: stop it with `tickbrew engine-stop` and start again",
-                                    socket.display(),
-                                    differs.join(", ")
-                                )));
-                            }
-                            hang_up(reader.into_inner()).await;
-                            let settings_file = settings_file.clone();
-                            let engine = TakenBack {
-                                process,
-                                settings_file,
-                            };
-                            return Ok(Some((engine, identity.run_id)));
-                        }
-                        Greeting::Busy => "it serves another client",
-                        Greeting::Closed => "it closes the connection before its hello",
-                        Greeting::NotAnEngine(reason) => {
-                            return Err(ServeError::Permanent(anyhow!(
-                                "what listens on {} is not an engine: {reason}",
-                                socket.display()
-                            )));
-                        }
+        // What an arm takes out of `found` is dropped with the arm, so no connection is held over the pause.
+        let waiting_for = match found {
+            Found::Silent(_) => return Err(frozen()),
+            Found::Said(process, stream, greeting) => match greeting {
+                Greeting::Hello(identity) => {
+                    let unknown = || {
+                        format!(
+                            "cannot tell whether the engine on {} is the one configured here",
+                            socket.display()
+                        )
+                    };
+                    let args = args
+                        .as_ref()
+                        .map_err(|e| ServeError::Permanent(anyhow!("{e}").context(unknown())))?;
+                    let digest = configured_digest(args, spec, config)
+                        .with_context(unknown)
+                        .map_err(classify_permanent_or_io)?;
+                    let differs = differences(&identity, &digest);
+                    if !differs.is_empty() {
+                        return Err(ServeError::Permanent(anyhow!(
+                            "the engine on {} is not the one configured here (differs: {}); it is left as \
+                             it is: stop it with `tickbrew engine-stop` and start again",
+                            socket.display(),
+                            differs.join(", ")
+                        )));
                     }
+                    hang_up(stream).await;
+                    let settings_file = settings_file.clone();
+                    let engine = TakenBack {
+                        process,
+                        settings_file,
+                    };
+                    return Ok(Some((engine, identity.run_id)));
                 }
-                Err(HoldError::NotOurs) => {
+                Greeting::Busy => "it serves another client",
+                Greeting::Closed => "it closes the connection before its hello",
+                Greeting::NotAnEngine(reason) => {
                     return Err(ServeError::Permanent(anyhow!(
-                        "what listens on {} is not a process of this user",
+                        "what listens on {} is not an engine: {reason}",
                         socket.display()
                     )));
                 }
-                Err(HoldError::Changed) => "it does not stay the same process when asked again",
-                Err(HoldError::Failed(e)) => {
-                    return Err(ServeError::Transient(
-                        anyhow::Error::new(e).context("holding the engine process"),
-                    ));
-                }
             },
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Found::Unheld(HoldError::NotOurs) => {
+                return Err(ServeError::Permanent(anyhow!(
+                    "what listens on {} is not a process of this user",
+                    socket.display()
+                )));
+            }
+            Found::Unheld(HoldError::Changed) => {
+                "it does not stay the same process when asked again"
+            }
+            Found::Unheld(HoldError::Failed(e)) => {
+                return Err(ServeError::Transient(
+                    anyhow::Error::new(e).context("holding the engine process"),
+                ));
+            }
+            Found::Denied(e) => {
                 return Err(ServeError::Permanent(anyhow!(
                     "cannot tell whose process listens on {}: {e}",
                     socket.display()
                 )));
             }
             // A full queue: somebody listens and takes no connection.
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Found::Full => {
                 if full_since.get_or_insert_with(Instant::now).elapsed() >= HELLO_WAIT {
                     return Err(frozen());
                 }
                 "it takes no connection"
             }
             // Nobody listens. An engine holds its settings file from before it listens until it has ended.
-            Ok(Err(_)) if !is_locked(&lock_path_for(&settings_file)) => return Ok(None),
-            Ok(Err(_)) => "its settings file is in use and it is starting or closing",
+            Found::Nobody if !is_locked(&lock_path_for(&settings_file)) => return Ok(None),
+            Found::Nobody => "its settings file is in use and it is starting or closing",
         };
         if Instant::now() >= deadline {
             return Err(ServeError::Transient(anyhow!(

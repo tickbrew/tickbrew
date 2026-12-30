@@ -18,7 +18,7 @@ use crate::{
     directory::{DirAccount, Directory},
     error::ApiError,
     external_orders::{CancelDispatched, ExternalOrderBook},
-    link::EngineLink,
+    link::{EngineLink, ReadQueryError, ReadQueryOutcome},
     market::Market,
     module::{Caller, ExecReply, Module, Op, WatchSource},
     names::{adapter_name, decode_segment, encode_segment},
@@ -947,10 +947,85 @@ impl Module for Adapter {
                 json!({"positions": self.positions.positions_of(&account.key)}),
             )),
             Below::Position(_) => Err(ApiError::not_found("not readable")),
-            Below::Order(order_id) => match self.orders.order_of_account(&account.key, &order_id) {
-                Some(order) => Ok(json!({"order": order})),
-                None => Err(ApiError::not_found(format!("unknown order {order_id}"))),
-            },
+            Below::Order(order_id) => {
+                if let Some(order) = self.orders.order_of_account(&account.key, &order_id) {
+                    return Ok(json!({"order": order}));
+                }
+                if !tickbrew_proto::is_order_command_id(&order_id)
+                    || self
+                        .orders
+                        .is_non_order_command_of_account(&account.key, &order_id)
+                {
+                    return Err(ApiError::not_found(format!("unknown order {order_id}")));
+                }
+                match self
+                    .engine
+                    .query_order(
+                        account.wire_id.clone(),
+                        account.key.clone(),
+                        order_id.clone(),
+                        account.is_simulated(),
+                    )
+                    .await
+                {
+                    Ok(ReadQueryOutcome::AlreadyInBook) => {
+                        match self.orders.order_of_account(&account.key, &order_id) {
+                            Some(order) => Ok(json!({"order": order})),
+                            None => Err(ApiError::not_found(format!("unknown order {order_id}"))),
+                        }
+                    }
+                    Ok(ReadQueryOutcome::CommandStatus {
+                        command_id,
+                        state,
+                        code,
+                        message,
+                        started_at,
+                    }) => {
+                        if let Some(order) = self.orders.order_of_account(&account.key, &order_id) {
+                            return Ok(json!({"order": order}));
+                        }
+                        match state {
+                            tickbrew_proto::CommandState::Refused => {
+                                let mut cmd = serde_json::Map::new();
+                                cmd.insert("command_id".into(), json!(command_id));
+                                cmd.insert("state".into(), json!("refused"));
+                                if let Some(code) = code {
+                                    cmd.insert("code".into(), json!(code));
+                                }
+                                if let Some(message) = message {
+                                    cmd.insert("message".into(), json!(message));
+                                }
+                                Ok(json!({"command": cmd}))
+                            }
+                            tickbrew_proto::CommandState::InProgress => Ok(json!({
+                                "command": {
+                                    "command_id": command_id,
+                                    "state": "in_progress",
+                                }
+                            })),
+                            tickbrew_proto::CommandState::NotReceived => {
+                                Err(ApiError::not_received(
+                                    format!("command {order_id} was not received by the engine"),
+                                    started_at,
+                                ))
+                            }
+                            tickbrew_proto::CommandState::Done => {
+                                Err(ApiError::not_found(format!("unknown order {order_id}")))
+                            }
+                        }
+                    }
+                    Ok(ReadQueryOutcome::NotAnOrder | ReadQueryOutcome::WrongAccount) => {
+                        Err(ApiError::not_found(format!("unknown order {order_id}")))
+                    }
+                    Err(ReadQueryError::LinkUnavailable) => Err(link_down()),
+                    Err(ReadQueryError::TooManyQueries) => Err(ApiError::engine_unavailable(
+                        "too many order queries in flight",
+                    )),
+                    Err(ReadQueryError::Timeout) => {
+                        Err(ApiError::engine_unavailable("no answer from the engine"))
+                    }
+                }
+            }
             Below::Instruments => Ok(json!({
                 "instruments": account
                     .instruments
@@ -3411,9 +3486,18 @@ mod netting_tests {
             conflict
         );
         // External cancel id also conflicts with settings set and CLX in the shared registry.
-        assert!(!f.orders.reserve_settings(&id(1)));
-        assert!(!f.orders.reserve_clx(&id(1)));
-        assert!(f.orders.reserve_settings(&id(7)));
+        assert!(
+            !f.orders
+                .reserve_settings(&id(1), "sim/TickBrew/sim/SIM-001")
+        );
+        assert!(
+            !f.orders
+                .reserve_clx(&id(1), vec!["sim/TickBrew/sim/SIM-001".into()])
+        );
+        assert!(
+            f.orders
+                .reserve_settings(&id(7), "sim/TickBrew/sim/SIM-001")
+        );
         assert_eq!(
             f.exec(
                 "external_orders/E2",
@@ -3422,7 +3506,10 @@ mod netting_tests {
             .await,
             conflict
         );
-        assert!(f.orders.reserve_clx(&id(8)));
+        assert!(
+            f.orders
+                .reserve_clx(&id(8), vec!["sim/TickBrew/sim/SIM-001".into()])
+        );
         assert_eq!(
             f.exec(
                 "external_orders/E2",
@@ -4983,7 +5070,11 @@ mod netting_tests {
             assert!(watch.rx.try_recv().is_err(), "{tail}: nothing published");
         }
         for n in 2..=6 {
-            assert!(f.orders.reserve_clx(&id(n)), "{n} is not reserved");
+            assert!(
+                f.orders
+                    .reserve_clx(&id(n), vec!["sim/TickBrew/sim/SIM-001".into()]),
+                "{n} is not reserved"
+            );
         }
 
         tokio::time::timeout(Duration::from_secs(2), engine)
