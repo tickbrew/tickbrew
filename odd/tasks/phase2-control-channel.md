@@ -25,7 +25,7 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 | C2a | S1, S6, S7 | client: one function for every change, queue in `logic`, socket, `client:/session` | items 2, 4 | done, Sonnet (`8267fbf`, `29c2020`) |
 | C2b | S4 | client: `workspaces:`, `client:/window`, `client:/views` | item 2 | done, Gemini (`a4ecc26`, `75c2741`) |
 | C3 | S5 | client: panic close | items 2, 4 | done, Sonnet (`b23d8a2`, `09e2dc6`) |
-| C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | in progress; bounded, Sonnet |
+| C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | done, Sonnet (`2d07247`, `4e9d782`) |
 | C5 | S8 | client: frame and tree | item 2 | pending; bounded, Sonnet (quota of Gemini, L9) |
 | C6 | all | proofs with the real programs, verifier, close with the maintainer | none | pending |
 
@@ -61,3 +61,6 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 - **L12 (2026-12-30), C3 written, reviewed and corrected** (`b23d8a2`, `09e2dc6`, Sonnet high). Suite before the review: 2094 passed, 0 failed. Review by Gemini Neon: 0 blockers, 1 major (the value of a confirmation sent inside a path was written to the record), 2 minors; the writer reported three more: a settings file replaced while it is opened was read as invalid and closed every connection (since C1), a tie between a person and an agent in one frame went to the agent, and the dialog of an agent could appear under a click. One batch, read by the orchestrator. Suite at `09e2dc6`: 2102 passed, 0 failed, 13 ignored, Valkey 12 of 12.
   - Known limit, in the contract: a `confirm` served between the press and the release of a click goes first.
   - Not tried yet: a real window, and the end of the client with a `confirm` on its way. They go to C6.
+- **L13 (2026-12-30), C4 written, reviewed and corrected** (`2d07247`, `4e9d782`, Sonnet medium). Review by another Sonnet sub-agent, because Gemini had 1.9% of its week: 1 blocker, 3 minors. The blocker: each command opened its own connection, and the panic close needs one for `open` and `confirm`; `exec PATH -` is now a session, tested on the real channel in process. `--timeout`, which nobody asked for, was removed. Suite: 2124 passed, 0 failed, 13 ignored, Valkey 12 of 12.
+  - The suite before it had 1 failure, of a new test: bash starts asynchronous commands with SIGINT ignored, and the test counted on the default. Reproduced and corrected.
+  - Not tried: a real `tickbrew-client` process with a window, another system user, a build off Unix. The first goes to C6.
