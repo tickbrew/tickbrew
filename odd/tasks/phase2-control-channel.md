@@ -1,0 +1,38 @@
+# Phase 2: control of a running client
+
+Objective: an agent reads and drives a running client through named operations, with `rwx` rights per module given by the user.
+Branch: `feat/phase2-control-channel`, on `main` (`fc7de90`). Delivery: `ask-on-risk`. Test runner: `cargo test` (`CARGO_BUILD_JOBS=2`) with Valkey, in the build worktrees.
+
+## Specs
+
+Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
+
+- **S1 - Off by default.** § Turning it on: no socket without `--control`; private socket, same system user, visible mark.
+- **S2 - Permissions.** § Permissions. The maintainer: "Todos los módulos en TickBrew deben tener permiso de lectura, escritura, ejecución (Como en UNIX) agéntica dada por el usuario". Nothing granted by default; enforced before dispatch.
+- **S3 - Settings without a panel.** § Settings file and `tickbrew control`. The maintainer: "toda configuración y seguridad debe ir diseñada desde ahora, indepenientemente de que pueda ser manipulable cuando llegue el diseño de nuestro Panel de Control para el UX/UI".
+- **S4 - Named operations.** § Requests: what a user does in the window has an operation, the arrangement of modules included; no raw input; the Gateway address and token stay out.
+- **S5 - Panic close.** § Panic close: `open` never sends; `confirm` needs `x`, `--control-clx` and the value of that attempt.
+- **S6 - Order and lost requests.** § Order and lost requests.
+- **S7 - Record.** § Record: author of each change, no secrets.
+- **S8 - Screen.** Frame and accessibility tree of a live window, with `r` on every visible module.
+
+## Tasks
+
+| Task | Specs | Route | Risk | Status |
+| --- | --- | --- | --- | --- |
+| C0 | all | design: cross review by the other provider, approval of the maintainer | none | in review |
+| C1 | S2, S3 | client core: modules, rights, settings file, record | item 2 | pending; delicate, Gemini |
+| C2 | S1, S4, S6, S7 | client: socket, queue, `workspace`, views and `session` | items 2, 4 | pending; delicate, Sonnet |
+| C3 | S5 | client: panic close | items 2, 4 | pending; delicate, Gemini |
+| C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | pending; bounded, Sonnet |
+| C5 | S8 | client: frame and tree | item 2 | pending; bounded, Gemini |
+| C6 | all | proofs with the real programs, verifier, close with the maintainer | none | pending |
+
+## Log
+
+- **L1 (2026-12-30), the maintainer chooses the feature by options**: "Canal de control (Recomendado)", offered as: "Entrega 3: el cliente se maneja con operaciones con nombre y con permisos, sin depender del ratón. [...] Empiezo por el diseño y te traigo sus decisiones antes de programar." Earlier, `phase2-client.md` L39: "Todo en TickBrew debe poder ser administrado por un agente".
+- **L2 (2026-12-30), three decisions by options, with notes, verbatim.**
+  - Entry: "Socket local del cliente (Recomendado)". Note: "Quiero entender que el socket local es un parche temporal, la idea de que pase todo por el gateway es la idea original de parecernos a Plan9 / RedoxOS me supongo.  Corrigeme si estoy mal o no estoy entendiendo del todo tu diseño."
+  - Activation: "Opción al arrancar (Recomendado)", which carried the new wording of `VISION.md` § Client decision, layer 3. Note: "Me supongo esta es la parte de seguridad agéntica que define el usuario.  Recuerda que toda configuración y seguridad debe ir diseñada desde ahora, indepenientemente de que pueda ser manipulable cuando llegue el diseño de nuestro Panel de Control para el UX/UI."
+  - Panic close: "Solo con permiso aparte (Recomendado)". Note: "Todos los módulos en TickBrew deben tener permiso de lectura, escritura, ejecución (Como en UNIX) agéntica dada por el usuario, integra esto en el plan de diseño."
+- **L3 (2026-12-30), what the code says.** Window actions already go through one enum, `Action` (`crates/tickbrew-client/src/state.rs:132`), applied by `TickBrewApp::apply_action`; the panic close goes apart. `Clx::start` sends at once when the settings of the account ask for no confirmation (`crates/tickbrew-client/src/clx.rs`, `poll`), so an agent must not reach it as it is. The layer 3 of `VISION.md` speaks of gestures "through the same path as the mouse": read here as the same `Action`, never raw clicks.
