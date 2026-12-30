@@ -410,5 +410,6 @@ fn receive(shared: &Shared, conn: &Arc<Conn>, id: u64, request: Result<Request, 
         conn: Arc::clone(conn),
         request,
         deadline: Instant::now() + shared.limits.request,
+        held: false,
     });
 }

@@ -50,6 +50,11 @@ pub(crate) trait Host {
         matches!(self.clx().phase(), Phase::Idle)
     }
     fn user_dragging_or_resizing(&self) -> bool;
+    /// Whether the input of this frame has a press or release of the pointer, a key press or an accessibility
+    /// action: what a person does with them takes effect when the frame is drawn, after the queue is served.
+    fn person_acts(&self) -> bool {
+        false
+    }
     /// The function through which the window applies its own actions. Returns `false` if the
     /// action was refused by the target (for example a chart range rejected by the chart library).
     fn apply(&mut self, action: Action, author: &Author) -> bool;
@@ -495,7 +500,7 @@ fn read_settings(file: &ControlSettingsFile) -> Result<SettingsSnapshot, String>
 
 /// Why the settings let nothing through: what the record says of a request of a connection they
 /// close.
-fn closing_result(settings: &Result<SettingsSnapshot, String>) -> RecordResult {
+pub(super) fn closing_result(settings: &Result<SettingsSnapshot, String>) -> RecordResult {
     match settings {
         Ok(SettingsSnapshot {
             load: SettingsLoad::Loaded(_),
@@ -760,8 +765,13 @@ impl Channel {
         let mut applied = self.follow_clx(host);
         let limits = &self.shared.limits;
         let (most, time) = (limits.frame_requests.max(1), limits.frame_time);
+        // A person wins a tie: the `confirm` of an agent waits for what they did to take effect.
+        let tie = host.person_acts();
         for taken in 0..self.shared.queued().min(most) {
             if taken > 0 && began.elapsed() >= time {
+                break;
+            }
+            if tie && self.shared.hold_back(Request::is_clx_confirm) {
                 break;
             }
             let Some(pending) = self.shared.take() else {
@@ -1480,6 +1490,7 @@ mod tests {
             conn: Arc::clone(conn),
             request: Request::parse(1, object).unwrap(),
             deadline: Instant::now() + Duration::from_secs(20),
+            held: false,
         }
     }
 

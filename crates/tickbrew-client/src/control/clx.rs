@@ -2,23 +2,19 @@
 //! `open`, what is checked before a `confirm` sends, and what closes an attempt by itself. The panic close itself is
 //! the window's ([`crate::clx::Clx`]), changed through the same function a person's click goes through.
 
-use std::{
-    fs::File,
-    io::{self, Read},
-    sync::Arc,
-    time::Instant,
-};
+use std::{io, sync::Arc, time::Instant};
 
 use serde_json::{Value, json};
 use tickbrew_client_core::{
     Authority, PanicCloseOutcome,
     control::{
         ControlModule, ControlOperation, ControlRight, RecordEntry, RecordResult, required_rights,
+        secret_random,
     },
 };
 
 use super::{
-    channel::{Channel, Host, grant},
+    channel::{Channel, Host, closing_result, grant},
     conn::{Conn, Owed, Refusal},
     ops::{ClxRequest, Request},
 };
@@ -33,8 +29,7 @@ struct Confirmation(String);
 
 impl Confirmation {
     fn new() -> io::Result<Self> {
-        let mut bytes = [0u8; 16];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let bytes: [u8; 16] = secret_random()?;
         Ok(Self(format!("{:032x}", u128::from_be_bytes(bytes))))
     }
 
@@ -249,9 +244,12 @@ fn result_of(outcome: &PanicCloseOutcome) -> RecordResult {
     match Verdict::of(outcome) {
         Verdict::NothingSent => RecordResult::Unavailable,
         Verdict::Refused => match outcome {
-            PanicCloseOutcome::Refused { code, .. } if code == "forbidden" => {
-                RecordResult::Forbidden
-            }
+            PanicCloseOutcome::Refused { code, .. } => match code.as_str() {
+                "forbidden" => RecordResult::Forbidden,
+                "engine_unavailable" | "settings_not_saved" => RecordResult::Unavailable,
+                "invalid" => RecordResult::Invalid,
+                _ => RecordResult::Conflict,
+            },
             _ => RecordResult::Conflict,
         },
         Verdict::Unknown => RecordResult::Unknown,
@@ -266,6 +264,7 @@ const fn conflict(message: &'static str) -> Refusal {
 
 const NOT_YOURS: Refusal = conflict("there is no confirmation of this connection");
 const LOST_RIGHT: &str = "the right to the panic close was lost";
+const ENDED: Refusal = Refusal::new(RecordResult::Unavailable, "the connection ended");
 
 impl Channel {
     pub(super) fn exec_clx(
@@ -373,7 +372,7 @@ impl Channel {
         let selected = matches!(host.state().connection, ConnectionState::Connected { .. })
             && host.state().selected_account.as_deref() == Some(account);
         let refusal = if conn.closed().is_some() {
-            Some(conflict("the connection ended"))
+            Some(ENDED)
         } else if !selected {
             Some(conflict(
                 "the account is not the selected one of a connected session",
@@ -412,6 +411,21 @@ impl Channel {
         true
     }
 
+    /// Whether `conn` still has `right` on the panic close and is there. Settings that became invalid or missing
+    /// are said as such, not as a right that was taken away; `lost` is for the latter.
+    fn holds(&self, conn: &Conn, right: ControlRight, lost: Refusal) -> Result<(), Refusal> {
+        let Some(grant) = grant(&self.settings, conn) else {
+            return Err(Refusal::new(closing_result(&self.settings), LOST_RIGHT));
+        };
+        if !grant.has(ControlModule::Clx, right) {
+            Err(lost)
+        } else if conn.closed().is_some() {
+            Err(ENDED)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether `conn` may send with this confirmation now.
     fn confirmable(
         &self,
@@ -433,11 +447,7 @@ impl Channel {
             return Err(NOT_YOURS);
         }
         // Without `w` the confirmation closes, whatever `x` says.
-        if !grant(&self.settings, conn)
-            .is_some_and(|grant| grant.has(ControlModule::Clx, ControlRight::Write))
-        {
-            return Err(conflict(LOST_RIGHT));
-        }
+        self.holds(conn, ControlRight::Write, conflict(LOST_RIGHT))?;
         if Instant::now() >= *deadline {
             return Err(conflict("the confirmation expired"));
         }
@@ -487,15 +497,9 @@ impl Channel {
         };
         // Everything again, right before sending: the wait for the record may have been long.
         self.refresh();
-        let allowed = grant(&self.settings, conn)
-            .is_some_and(|grant| grant.has(ControlModule::Clx, ControlRight::Execute));
-        let checked = if !allowed {
-            Err(Refusal::FORBIDDEN)
-        } else if conn.closed().is_some() {
-            Err(conflict("the connection ended"))
-        } else {
-            self.confirmable(conn, account, confirmation, host)
-        };
+        let checked = self
+            .holds(conn, ControlRight::Execute, Refusal::FORBIDDEN)
+            .and_then(|()| self.confirmable(conn, account, confirmation, host));
         if let Err(refusal) = checked {
             owed.settle(refusal.result);
             conn.refuse(request.id, refusal);
@@ -565,18 +569,12 @@ impl Channel {
             return changed;
         };
         let reading = matches!(opened.stage, Stage::Reading { .. });
-        let allowed = grant(&self.settings, &opened.conn)
-            .is_some_and(|grant| grant.has(ControlModule::Clx, ControlRight::Write));
+        let held = self.holds(&opened.conn, ControlRight::Write, conflict(LOST_RIGHT));
         let end = if host.clx().unsent() != Some(opened.attempt) {
             // A person took its place, or it was cancelled, or the account or the session changed.
             Some(conflict("the attempt ended before its confirmation was up"))
-        } else if !allowed {
-            Some(conflict(LOST_RIGHT))
-        } else if opened.conn.closed().is_some() {
-            Some(Refusal::new(
-                RecordResult::Unavailable,
-                "the connection ended",
-            ))
+        } else if let Err(refusal) = held {
+            Some(refusal)
         } else if Instant::now() < opened.deadline {
             None
         } else if reading {

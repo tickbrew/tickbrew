@@ -64,6 +64,19 @@ impl Host for Window<'_> {
         self.app.user_dragging_or_resizing
     }
 
+    fn person_acts(&self) -> bool {
+        self.ctx.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerButton { .. }
+                        | egui::Event::Key { pressed: true, .. }
+                        | egui::Event::AccessKitActionRequest(_)
+                )
+            })
+        })
+    }
+
     fn apply(&mut self, action: Action, author: &Author) -> bool {
         let before = self.app.views_key();
         let applied = self.app.apply_action(action, author, Some(self.ctx));

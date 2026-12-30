@@ -310,6 +310,8 @@ pub(super) struct Pending {
     pub conn: Arc<Conn>,
     pub request: Request,
     pub deadline: Instant,
+    /// It waited one frame for what a person did in it (see [`Shared::hold_back`]).
+    pub held: bool,
 }
 
 pub(super) struct Shared {
@@ -360,6 +362,18 @@ impl Shared {
     /// The oldest request, for the UI thread. It is applied only if its deadline has not passed.
     pub(super) fn take(&self) -> Option<Pending> {
         locked(&self.queue).pop_front()
+    }
+
+    /// Whether the request at the front stays there for one frame, if `waits` says so of it: once per request. It
+    /// stays first, so it keeps its place among the requests of its connection.
+    pub(super) fn hold_back(&self, waits: impl FnOnce(&Request) -> bool) -> bool {
+        match locked(&self.queue).front_mut() {
+            Some(front) if !front.held && waits(&front.request) => {
+                front.held = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn queued(&self) -> usize {

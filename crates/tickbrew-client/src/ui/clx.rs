@@ -5,7 +5,7 @@ use std::time::Duration;
 use egui::{
     Align, Align2, Area, Button, Event, FontId, Frame, Id, Key, Layout, Margin, Modal, Modifiers,
     Order, PointerButton, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind,
-    Ui, WidgetInfo, pos2, text::LayoutJob, vec2,
+    Ui, UiBuilder, WidgetInfo, pos2, text::LayoutJob, vec2,
 };
 use tickbrew_client_core::{
     Authority, CloseResult, ClxSettings, PanicCloseOutcome, PanicCloseReport, StreamStatus,
@@ -210,22 +210,98 @@ fn fresh_click(response: &Response) -> bool {
 fn dialog(id: &'static str, theme: &Theme) -> Modal {
     Modal::new(Id::unique(id))
         .backdrop_color(theme.colors.scrim)
-        .frame(
-            Frame::NONE
-                .fill(theme.colors.panel)
-                .stroke(theme.border_stroke())
-                .corner_radius(theme.corner_radius_lg())
-                .inner_margin(Margin::same(theme.spacing.xl as i8)),
-        )
+        .frame(dialog_frame(theme))
 }
 
-/// A dialog's two buttons, the safe one with the focus. `Some(true)` for the other one, `Some(false)` for the safe one
-/// or Esc. `question` tells one question from the next, so that the focus of one is never left on the next.
-fn choice(ui: &mut Ui, theme: &Theme, safe: &str, danger: &str, question: u64) -> Option<bool> {
+fn dialog_frame(theme: &Theme) -> Frame {
+    Frame::NONE
+        .fill(theme.colors.panel)
+        .stroke(theme.border_stroke())
+        .corner_radius(theme.corner_radius_lg())
+        .inner_margin(Margin::same(theme.spacing.xl as i8))
+}
+
+/// A dialog that appears on its own. It looks and takes the clicks as [`dialog`] does, but it is not modal for egui:
+/// a modal takes the keyboard focus from what is behind it, here from where the person is typing.
+fn unasked_dialog<T>(
+    ctx: &egui::Context,
+    id: &'static str,
+    theme: &Theme,
+    content: impl FnOnce(&mut Ui) -> T,
+) -> T {
+    Modal::default_area(Id::unique(id))
+        .show(ctx, |ui| {
+            let behind = ui.ctx().content_rect();
+            let sense = Sense::CLICK | Sense::DRAG;
+            let mut backdrop = ui.new_child(UiBuilder::new().sense(sense).max_rect(behind));
+            backdrop.set_min_size(behind.size());
+            ui.painter().rect_filled(behind, 0.0, theme.colors.scrim);
+            backdrop.response();
+            ui.scope_builder(UiBuilder::new().sense(sense), |ui| {
+                dialog_frame(theme).show(ui, content).inner
+            })
+            .inner
+        })
+        .inner
+}
+
+/// How long the button that sends is inert on a confirmation that an agent opened. It appears without a gesture of the
+/// person, perhaps under a click that was on its way to something else.
+const AGENT_CONFIRM_DELAY: Duration = Duration::from_millis(500);
+
+/// When a question that nobody here asked for was first drawn, and whether the pointer was pressed before it took
+/// clicks and is not released yet.
+#[derive(Clone, Copy)]
+struct Appeared {
+    at: f64,
+    early_press: bool,
+}
+
+/// For the button that sends such a `question`: whether it is enabled, and whether it takes what is done to it now.
+fn appeared(ui: &Ui, question: u64) -> (bool, bool) {
+    let id = ui.scope_id().with(("appeared", question));
+    let (now, down, pressed) =
+        ui.input(|i| (i.time, i.pointer.any_down(), i.pointer.any_pressed()));
+    let mut seen = ui.data(|d| d.get_temp(id)).unwrap_or(Appeared {
+        at: now,
+        early_press: false,
+    });
+    let wait = AGENT_CONFIRM_DELAY.as_secs_f64() - (now - seen.at);
+    let enabled = wait <= 0.0;
+    if !enabled {
+        seen.early_press |= down || pressed;
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(wait));
+    }
+    let takes = enabled && !seen.early_press;
+    seen.early_press &= down;
+    ui.data_mut(|d| d.insert_temp(id, seen));
+    (enabled, takes)
+}
+
+/// A dialog's two buttons. `Some(true)` for the one that acts, `Some(false)` for the safe one or Esc. `question` tells
+/// one question from the next, so that the focus of one is never left on the next.
+///
+/// A question that the person asked for has the focus on the safe button. One that appears on its own (`unasked`)
+/// takes the focus from nowhere, and its button that acts waits [`AGENT_CONFIRM_DELAY`].
+fn choice(
+    ui: &mut Ui,
+    theme: &Theme,
+    safe: &str,
+    danger: &str,
+    question: u64,
+    unasked: bool,
+) -> Option<bool> {
     let mut answer = None;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let size = vec2(0.0, theme.sizes.input_height);
-        let acts = ui.add(
+        let (enabled, takes) = if unasked {
+            appeared(ui, question)
+        } else {
+            (true, true)
+        };
+        let acts = ui.add_enabled(
+            enabled,
             Button::new(
                 RichText::new(danger)
                     .font(theme.text_font())
@@ -244,9 +320,10 @@ fn choice(ui: &mut Ui, theme: &Theme, safe: &str, danger: &str, question: u64) -
         );
         // Focus once, when the dialog appears; Tab moves it from there.
         let focused = ui.scope_id().with(("focused", question));
-        if !ui
-            .data(|d| d.get_temp::<u64>(focused))
-            .is_some_and(|frame| frame + 1 >= ui.ctx().cumulative_frame_nr())
+        if !unasked
+            && !ui
+                .data(|d| d.get_temp::<u64>(focused))
+                .is_some_and(|frame| frame + 1 >= ui.ctx().cumulative_frame_nr())
         {
             keeps.request_focus();
         }
@@ -257,7 +334,7 @@ fn choice(ui: &mut Ui, theme: &Theme, safe: &str, danger: &str, question: u64) -
                 focus_ring(ui, response, theme);
             }
         }
-        if fresh_click(&acts) {
+        if fresh_click(&acts) && takes {
             answer = Some(true);
         }
         if fresh_click(&keeps) {
@@ -326,36 +403,41 @@ fn confirmation(
     } else {
         "Close everything"
     };
-    dialog("tickbrew_clx_confirm", theme)
-        .show(ctx, |ui| {
-            ui.set_width(theme.sizes.clx_dialog_width);
-            ui.spacing_mut().item_spacing.y = theme.spacing.md;
-            heading(ui, theme, format!("Panic close {}?", target.title));
-            if let Author::Agent(name) = clx.author() {
-                line(ui, theme, format!("Opened by the agent {name}."));
-            }
-            let (broker, environment, number) = account_parts_from_path(&target.account);
-            egui::Grid::new("tickbrew_clx_account")
-                .num_columns(2)
-                .spacing(vec2(theme.spacing.xl, theme.spacing.xs))
-                .show(ui, |ui| {
-                    for (name, value) in [
-                        ("Account", Some(target.title.clone())),
-                        ("Broker", broker),
-                        ("Environment", environment),
-                        ("Number", number),
-                    ] {
-                        note(ui, theme, name);
-                        line(ui, theme, value.unwrap_or_else(|| target.account.clone()));
-                        ui.end_row();
-                    }
-                });
-            line(ui, theme, scope);
-            note(ui, theme, known(state));
-            ui.add_space(theme.spacing.sm);
-            choice(ui, theme, "Cancel", close, clx.attempt())
-        })
-        .inner
+    let unasked = *clx.author() != Author::User;
+    let content = |ui: &mut Ui| {
+        ui.set_width(theme.sizes.clx_dialog_width);
+        ui.spacing_mut().item_spacing.y = theme.spacing.md;
+        heading(ui, theme, format!("Panic close {}?", target.title));
+        if let Author::Agent(name) = clx.author() {
+            line(ui, theme, format!("Opened by the agent {name}."));
+        }
+        let (broker, environment, number) = account_parts_from_path(&target.account);
+        egui::Grid::new("tickbrew_clx_account")
+            .num_columns(2)
+            .spacing(vec2(theme.spacing.xl, theme.spacing.xs))
+            .show(ui, |ui| {
+                for (name, value) in [
+                    ("Account", Some(target.title.clone())),
+                    ("Broker", broker),
+                    ("Environment", environment),
+                    ("Number", number),
+                ] {
+                    note(ui, theme, name);
+                    line(ui, theme, value.unwrap_or_else(|| target.account.clone()));
+                    ui.end_row();
+                }
+            });
+        line(ui, theme, scope);
+        note(ui, theme, known(state));
+        ui.add_space(theme.spacing.sm);
+        choice(ui, theme, "Cancel", close, clx.attempt(), unasked)
+    };
+    const ID: &str = "tickbrew_clx_confirm";
+    if unasked {
+        unasked_dialog(ctx, ID, theme, content)
+    } else {
+        dialog(ID, theme).show(ctx, content).inner
+    }
 }
 
 /// How much the client knows of what there is to close.
@@ -406,7 +488,7 @@ fn close_question(ctx: &egui::Context, target: &Target, theme: &Theme) -> Option
                 "The request was handed over and is not withdrawn. If this window closes, its result will not be shown here: check the positions and orders of this account.",
             );
             ui.add_space(theme.spacing.sm);
-            choice(ui, theme, "Keep open", "Close anyway", 0)
+            choice(ui, theme, "Keep open", "Close anyway", 0, false)
         })
         .inner
 }

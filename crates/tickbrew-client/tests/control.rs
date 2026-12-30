@@ -4120,6 +4120,11 @@ impl Close {
     /// `clx` is `--control-clx`. The window is connected, with SIM-001 selected, and the settings of the account ask
     /// for confirmation.
     fn with(clx: bool, limits: ControlLimits, size: egui::Vec2) -> Self {
+        Self::stepping(clx, limits, size, 0.25)
+    }
+
+    /// `step` is the time of the window that passes in one frame.
+    fn stepping(clx: bool, limits: ControlLimits, size: egui::Vec2, step: f32) -> Self {
         let gateway = Gateway::start();
         gateway.settings("on", "full");
         let dirs = Dirs::new();
@@ -4143,7 +4148,7 @@ impl Close {
         .unwrap();
         let window = Harness::builder()
             .with_size(size)
-            .with_step_dt(0.25)
+            .with_step_dt(step)
             .build_ui_state(|ui, app: &mut TickBrewApp| app.render_ui(ui), app);
         let mut close = Self {
             gateway,
@@ -4281,6 +4286,64 @@ impl Close {
 
     fn line(&mut self, agent: &Agent) -> Value {
         self.next(agent).expect("the connection was closed")
+    }
+
+    /// Sends a `client:/clx` request without a frame, so that the next one finds it queued.
+    fn queue(&mut self, agent: &mut Agent, op: &str, body: Value) -> u64 {
+        let take_in = |lines: &mut VecDeque<(usize, Option<String>)>, event| match event {
+            Event::Wake => true,
+            Event::Line(id, line) => {
+                lines.push_back((id, Some(line)));
+                false
+            }
+            Event::Closed(id) => {
+                lines.push_back((id, None));
+                false
+            }
+        };
+        while let Ok(event) = self.events.try_recv() {
+            take_in(&mut self.lines, event);
+        }
+        let id = self.send(agent, op, CLX, body);
+        // A queued request asks for a frame.
+        loop {
+            let event = self
+                .events
+                .recv_timeout(PATIENCE)
+                .expect("nothing was queued");
+            if take_in(&mut self.lines, event) {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+        id
+    }
+
+    /// Events of the pointer on the button `label`, all in the next frame.
+    fn pointer(&mut self, label: &str, pressed: &[bool]) {
+        let pos = self.window.get_by_label(label).rect().center();
+        let events = &mut self.window.input_mut().events;
+        events.push(egui::Event::PointerMoved(pos));
+        for &pressed in pressed {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+        self.window.step();
+    }
+
+    fn key(&mut self, key: egui::Key) {
+        self.window.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        self.window.step();
     }
 
     /// Sends a request and returns its id.
@@ -4561,6 +4624,10 @@ fn a_confirmation_sends_one_panic_close_and_answers_with_its_outcome() {
 
 #[test]
 fn each_verdict_is_answered_and_recorded() {
+    let refusal = |status, code: &str| {
+        let body = json!({"error": {"code": code, "message": "no right"}}).to_string();
+        Answer::Reply(status, body)
+    };
     for (reply, verdict, recorded) in [
         (Answer::Reply(200, one_row_report()), "done", "ok"),
         (
@@ -4571,14 +4638,11 @@ fn each_verdict_is_answered_and_recorded() {
             "not_everything_closed",
             "conflict",
         ),
-        (
-            Answer::Reply(
-                403,
-                json!({"error": {"code": "forbidden", "message": "no right"}}).to_string(),
-            ),
-            "refused",
-            "forbidden",
-        ),
+        (refusal(403, "forbidden"), "refused", "forbidden"),
+        (refusal(409, "not_supported"), "refused", "conflict"),
+        (refusal(503, "engine_unavailable"), "refused", "unavailable"),
+        (refusal(500, "settings_not_saved"), "refused", "unavailable"),
+        (refusal(400, "invalid"), "refused", "invalid"),
         // The reply is lost: unknown, as an answer and not as an error, and nothing is sent again.
         (Answer::Drop, "unknown", "unknown"),
     ] {
@@ -4590,7 +4654,7 @@ fn each_verdict_is_answered_and_recorded() {
         assert_eq!(answer["ok"]["verdict"], verdict, "{answer}");
         match verdict {
             "refused" => {
-                assert_eq!(answer["ok"]["code"], "forbidden");
+                assert!(answer["ok"]["code"].is_string(), "{answer}");
                 assert_eq!(answer["ok"]["cause"], "no right");
                 assert_eq!(answer["ok"]["rows"], Value::Null);
             }
@@ -4946,6 +5010,35 @@ fn a_right_lost_or_a_connection_ended_while_reading_opens_nothing() {
 }
 
 #[test]
+fn settings_that_stop_being_valid_while_reading_are_said_in_the_record() {
+    for missing in [false, true] {
+        let mut close = Close::new();
+        let mut agent = close.agent("alpha", CLX_AGENT);
+        let release = close.gateway.hold_settings();
+        close.send(&mut agent, "exec", CLX, open_body(A));
+        close.wait_phase("reading");
+        let settings = close.dirs.settings().path().to_owned();
+        if missing {
+            fs::remove_file(settings).unwrap();
+        } else {
+            fs::write(settings, "{").unwrap();
+        }
+        close.wait_phase("idle");
+        let expected = if missing {
+            "settings_missing"
+        } else {
+            "settings_invalid"
+        };
+        assert_eq!(
+            close.recorded("clx_open").last(),
+            Some(&line_of("outcome", "alpha", expected))
+        );
+        assert_eq!(close.posts(), 0);
+        drop(release);
+    }
+}
+
+#[test]
 fn settings_that_are_never_answered_open_nothing() {
     let mut close = Close::with(
         true,
@@ -5037,6 +5130,9 @@ fn what_the_record_cannot_say_is_not_sent_and_all_is_checked_again_after_it() {
         (1, "forbidden"),
         (2, "conflict"),
         (3, "conflict"),
+        (4, "settings_invalid"),
+        (5, "settings_missing"),
+        (6, "unavailable"),
     ] {
         let lifetime = Duration::from_millis(if way == 2 { 600 } else { 20_000 });
         let mut close = Close::with(true, patient(lifetime), vec2(1440.0, 900.0));
@@ -5044,8 +5140,9 @@ fn what_the_record_cannot_say_is_not_sent_and_all_is_checked_again_after_it() {
         let value = close.open(&mut agent);
         let held = close.hold_record();
         let settings = close.dirs.settings().path().to_owned();
+        let stream = agent.stream.try_clone().unwrap();
         let meanwhile = thread::spawn(move || {
-            let file = ControlSettingsFile::new(settings);
+            let file = ControlSettingsFile::new(settings.clone());
             let name = AgentName::parse("alpha").unwrap();
             thread::sleep(Duration::from_millis(if way == 2 { 900 } else { 200 }));
             match way {
@@ -5065,8 +5162,13 @@ fn what_the_record_cannot_say_is_not_sent_and_all_is_checked_again_after_it() {
                         ControlRights::parse("r-x").unwrap(),
                     )
                     .unwrap(),
+                4 => fs::write(&settings, "{").unwrap(),
+                5 => fs::remove_file(&settings).unwrap(),
+                6 => stream.shutdown(std::net::Shutdown::Both).unwrap(),
                 _ => {}
             }
+            // The server has read the end of the connection before the record is let go.
+            thread::sleep(Duration::from_millis(100));
             drop(held);
         });
         close.send(&mut agent, "exec", CLX, confirm_body(A, &value));
@@ -5120,23 +5222,59 @@ fn after_an_agent_selects_an_account_a_person_is_asked_to_confirm() {
     close.until("the POST", |c| c.posts() == 3);
     close.wait_phase("idle");
 
-    // An agent's own attempt, confirmed or not, does not lift it; a person selecting an account does.
-    choose(&mut close, &mut agent, A);
-    close.open(&mut agent);
-    close.exec(&mut agent, cancel_body());
-    close.wait_button("Panic close SIM-001");
-    close.click("Panic close SIM-001");
+    // What an agent does with an attempt of its own does not lift it, and neither does what a person does with an
+    // agent's: after each, the person is still asked. An agent selects the account again before each, and a person's
+    // Cancel of their own confirmation, which lifts it, closes the one of the check.
+    let mut posts = 3;
+    for way in [
+        "an agent cancels its own",
+        "an agent confirms its own",
+        "a person confirms an agent's",
+        "a person cancels an agent's",
+    ] {
+        choose(&mut close, &mut agent, A);
+        let value = close.open(&mut agent);
+        match way {
+            "an agent cancels its own" => {
+                close.exec(&mut agent, cancel_body());
+            }
+            "an agent confirms its own" => {
+                let answer = close.exec(&mut agent, confirm_body(A, &value));
+                assert_eq!(answer["ok"]["verdict"], "done", "{way}");
+                posts += 1;
+            }
+            "a person confirms an agent's" => {
+                close.wait_button("Close everything");
+                close.click("Close everything");
+                posts += 1;
+            }
+            _ => close.click("Cancel"),
+        }
+        close.until("the POST", |c| c.posts() == posts);
+        close.wait_phase("idle");
+        close.wait_button("Panic close SIM-001");
+        close.click("Panic close SIM-001");
+        close.wait_label("Cancel");
+        assert_eq!(close.posts(), posts, "{way}");
+        close.click("Cancel");
+    }
+
+    // A person's confirmation that is dropped without an answer, here because the session changed, leaves it on.
+    choose(&mut close, &mut agent, B);
+    close.wait_button("Panic close SIM-002");
+    close.click("Panic close SIM-002");
     close.wait_label("Cancel");
-    assert_eq!(close.posts(), 3);
-    // Given up without an answer of the person: it holds.
-    close
-        .window
-        .state_mut()
-        .dispatch(Action::SelectAccount(B.to_owned()));
+    let server = close.gateway.url.clone();
+    close.window.state_mut().dispatch(Action::SubmitConnect {
+        server,
+        token: "dev-alice".to_owned(),
+    });
     close.wait_phase("idle");
     close.wait_button("Panic close SIM-002");
     close.click("Panic close SIM-002");
-    close.until("the POST", |c| c.posts() == 4);
+    close.wait_label("Cancel");
+    assert_eq!(close.posts(), posts);
+    assert_eq!(close.phase(), "confirming");
 }
 
 #[test]
@@ -5215,15 +5353,250 @@ fn the_confirmation_value_is_only_in_the_answer_of_open() {
     let answer = close.exec(&mut agent, confirm_body(B, &value));
     assert_eq!(code(&answer), "conflict", "{answer}");
     told.push(answer.to_string());
+    // The value given as part of a path: whole and with other text around it, in every kind of path.
+    for text in &told {
+        assert!(!text.contains(&value), "{text}");
+    }
+    let mut told = Vec::new();
+    let value = close.open(&mut agent);
+    let encoded = format!("%{:02x}{}", value.as_bytes()[0], &value[1..]);
+    let mut paths = 0;
+    for piece in [
+        value.clone(),
+        value.to_ascii_uppercase(),
+        encoded.clone(),
+        format!("pre-{value}-post"),
+    ] {
+        for path in [
+            format!("client:/views/{piece}"),
+            format!("workspaces:/alice/{piece}"),
+            format!("workspaces:/{piece}/main"),
+            format!("workspaces:/alice/main/views/{piece}"),
+            format!("client:/screen/{piece}"),
+            format!("client:/{piece}"),
+            piece.clone(),
+        ] {
+            let id = close.send(&mut watcher, "read", &path, json!({}));
+            loop {
+                let line = close.line(&watcher);
+                told.push(line.to_string());
+                if line["id"] == id {
+                    break;
+                }
+            }
+            paths += 1;
+        }
+    }
     close.settle();
     while let Ok(Event::Line(_, line)) = close.events.try_recv() {
         told.push(line);
     }
     told.extend(close.lines.iter().filter_map(|(_, line)| line.clone()));
+    let record = close.record();
+    let refused = record
+        .iter()
+        .filter(|line| line["path"] == "<unknown>")
+        .count();
+    assert_eq!(refused, paths, "{record:?}");
     told.push(fs::read_to_string(close.dirs.record_path()).unwrap());
     for text in told {
-        assert!(!text.contains(&value), "{text}");
+        // Without its first digit, which the encoded form writes as `%XX`.
+        assert!(!text.to_ascii_lowercase().contains(&value[1..]), "{text}");
     }
+}
+
+#[test]
+fn a_person_wins_a_tie_with_the_confirm_of_an_agent() {
+    for (gesture, frames, posts) in [
+        ("Cancel", "one", 0),
+        ("Cancel", "two", 0),
+        ("Cancel", "accessibility", 0),
+        ("Panic close SIM-001", "one", 0),
+        ("Panic close SIM-001", "two", 0),
+        ("Close everything", "one", 1),
+        ("Close everything", "two", 1),
+    ] {
+        let way = format!("{gesture}, {frames}");
+        let mut close = Close::new();
+        let mut agent = close.agent("alpha", CLX_AGENT);
+        let value = close.open(&mut agent);
+        // The button that sends an agent's attempt takes no click at once.
+        close.wait_button("Close everything");
+        // The click is in the frame that finds the `confirm` queued: whole, or its release.
+        if frames == "two" {
+            close.pointer(gesture, &[true]);
+        }
+        let confirm = close.queue(&mut agent, "exec", confirm_body(A, &value));
+        match frames {
+            "one" => close.pointer(gesture, &[true, false]),
+            "two" => close.pointer(gesture, &[false]),
+            _ => {
+                close.window.get_by_label(gesture).click_accesskit();
+                close.window.step();
+            }
+        }
+        let answer = close.answer(&agent, confirm);
+        assert_eq!(code(&answer), "conflict", "{way}: {answer}");
+        close.settle();
+        assert_eq!(close.posts(), posts, "{way}");
+        assert_eq!(
+            close.recorded("clx_confirm"),
+            [line_of("refusal", "alpha", "conflict")],
+            "{way}"
+        );
+        let results = close.read(&mut agent)["results"].clone();
+        match posts {
+            0 => assert_eq!(results, json!([]), "{way}"),
+            _ => assert_eq!(results[0]["author"], "agent:alpha", "{way}: {results}"),
+        }
+        assert_eq!(
+            close.phase(),
+            if gesture.starts_with("Panic") {
+                "confirming"
+            } else {
+                "idle"
+            },
+            "{way}"
+        );
+    }
+}
+
+#[test]
+fn a_person_who_keeps_typing_holds_a_confirm_back_one_frame_only() {
+    let mut close = Close::new();
+    let mut agent = close.agent("alpha", CLX_AGENT);
+    let value = close.open(&mut agent);
+    let confirm = close.queue(&mut agent, "exec", confirm_body(A, &value));
+    let read = close.queue(&mut agent, "read", json!({}));
+    close.key(egui::Key::A);
+    assert_eq!(close.phase(), "confirming");
+    // Neither the confirm nor what its connection asked after it was served.
+    thread::sleep(Duration::from_millis(100));
+    assert!(close.lines.is_empty(), "{:?}", close.lines);
+    while let Ok(event) = close.events.try_recv() {
+        assert!(matches!(event, Event::Wake), "something was answered");
+    }
+    close.key(egui::Key::A);
+    let answer = close.answer(&agent, read);
+    assert_eq!(answer["ok"]["phase"], "running", "{answer}");
+    assert_eq!(close.answer(&agent, confirm)["ok"]["verdict"], "done");
+    assert_eq!(close.posts(), 1);
+
+    // The pointer that only moves holds nothing back.
+    close.wait_phase("idle");
+    let value = close.open(&mut agent);
+    let confirm = close.queue(&mut agent, "exec", confirm_body(A, &value));
+    close
+        .window
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(5.0, 500.0)));
+    close.window.step();
+    assert_eq!(close.phase(), "running");
+    assert_eq!(close.answer(&agent, confirm)["ok"]["verdict"], "done");
+    assert_eq!(close.posts(), 2);
+}
+
+#[test]
+fn the_button_that_sends_takes_nothing_while_an_agents_confirmation_appears() {
+    const SEND: &str = "Close everything";
+    // A click and an accessibility action in the first 500 ms, and a click whose press began in them. Each frame
+    // here is 100 ms.
+    let appearing = || {
+        let mut close = Close::stepping(true, ControlLimits::default(), vec2(1440.0, 900.0), 0.1);
+        let mut agent = close.agent("alpha", CLX_AGENT);
+        close.send(&mut agent, "exec", CLX, open_body(A));
+        close.wait_phase("confirming");
+        // The first frame of a dialog only measures it.
+        close.window.step();
+        (close, agent)
+    };
+    for way in ["click", "accessibility", "early press"] {
+        let (mut close, _agent) = appearing();
+        assert!(!close.button_enabled(SEND), "{way}");
+        match way {
+            "click" => close.pointer(SEND, &[true, false]),
+            "accessibility" => {
+                close.window.get_by_label(SEND).click_accesskit();
+                close.window.step();
+            }
+            _ => {
+                close.pointer(SEND, &[true]);
+                assert!(!close.button_enabled(SEND));
+                for _ in 0..5 {
+                    close.window.step();
+                }
+                assert!(close.button_enabled(SEND));
+                close.pointer(SEND, &[false]);
+            }
+        }
+        close.settle();
+        assert_eq!(close.phase(), "confirming", "{way}");
+        assert_eq!(close.posts(), 0, "{way}");
+        close.wait_button(SEND);
+        close.click(SEND);
+        close.until("the POST", |c| c.posts() == 1);
+    }
+
+    // What is behind takes no click, and Cancel takes one at once.
+    let (mut close, _agent) = appearing();
+    close.pointer("Add symbol to watchlist", &[true, false]);
+    close.window.step();
+    assert!(close.window.state().state().symbol_search.is_none());
+    assert_eq!(close.phase(), "confirming");
+    close.pointer("Cancel", &[true, false]);
+    assert_eq!(close.phase(), "idle");
+    assert_eq!(close.posts(), 0);
+
+    // A person's confirmation is as before: ready at once, with the focus on Cancel.
+    let mut close = Close::new();
+    close.click("Panic close SIM-001");
+    close.wait_phase("confirming");
+    close.window.step();
+    assert!(close.button_enabled(SEND));
+    close.key(egui::Key::Enter);
+    assert_eq!(close.phase(), "idle");
+    assert_eq!(close.posts(), 0);
+}
+
+#[test]
+fn an_agents_confirmation_leaves_the_keyboard_where_the_person_has_it() {
+    let mut close = Close::new();
+    let mut agent = close.agent("alpha", CLX_AGENT);
+    close.click("Add symbol to watchlist");
+    let query = |close: &mut Close| {
+        close
+            .window
+            .state()
+            .state()
+            .symbol_search
+            .as_ref()
+            .map(|search| search.query.clone())
+    };
+    let types = |close: &mut Close, text: &str| {
+        let events = &mut close.window.input_mut().events;
+        events.push(egui::Event::Text(text.to_owned()));
+        close.window.step();
+    };
+    close.window.step();
+    types(&mut close, "eu");
+    assert_eq!(query(&mut close).as_deref(), Some("eu"));
+
+    close.send(&mut agent, "exec", CLX, open_body(A));
+    close.wait_phase("confirming");
+    close.settle();
+    types(&mut close, "r");
+    assert_eq!(query(&mut close).as_deref(), Some("eur"));
+    // Nor do the keys that press a button answer it.
+    close.key(egui::Key::Enter);
+    close.key(egui::Key::Space);
+    close.settle();
+    assert_eq!(close.phase(), "confirming");
+    assert_eq!(close.posts(), 0);
+    // The dialog is over the one the person was in.
+    close.click("Cancel");
+    assert_eq!(close.phase(), "idle");
+    assert_eq!(query(&mut close).as_deref(), Some("eur"));
 }
 
 #[test]

@@ -157,6 +157,29 @@ fn describe_inaccessible_file(dir_fd: BorrowedFd<'_>, file_name: &OsStr, label: 
     format!("{label} is not accessible to the current user")
 }
 
+/// How many times a name is opened while it is given another file, before that is said.
+const OPENS: usize = 16;
+
+/// Opens a file with `open` and checks what was opened. A link count of zero says that the file that was opened has
+/// no name any more: an atomic replacement put another one there between `openat` and `fstat`, so the name is opened
+/// again. Every other count but one is a hard link and is refused at once.
+fn open_checked(
+    label: &str,
+    mut open: impl FnMut() -> Result<OwnedFd, FsCheckError>,
+) -> Result<(OwnedFd, Stat), FsCheckError> {
+    for _ in 0..OPENS {
+        let fd = open()?;
+        let stat = fstat(&fd).map_err(|e| FsCheckError::Io(e.into()))?;
+        if stat.st_nlink != 0 {
+            validate_file_stat(&stat, current_uid(), label).map_err(FsCheckError::Invalid)?;
+            return Ok((fd, stat));
+        }
+    }
+    Err(FsCheckError::Invalid(format!(
+        "{label} kept being replaced while it was opened"
+    )))
+}
+
 /// Opens an existing regular file under `dir_fd` without following symlinks and checks `fstat`.
 ///
 /// Returns `Ok(None)` when the file does not exist.
@@ -166,30 +189,26 @@ pub(crate) fn open_existing_regular_file(
     label: &str,
 ) -> Result<Option<(File, Stat)>, FsCheckError> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let fd = match openat(dir_fd, file_name, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(err) if is_symlink_errno(err) => {
-            return Err(FsCheckError::Invalid(format!(
+    let opened = open_checked(label, || {
+        match openat(dir_fd, file_name, flags, Mode::empty()) {
+            Ok(fd) => Ok(fd),
+            Err(err) if is_symlink_errno(err) => Err(FsCheckError::Invalid(format!(
                 "{label} must not be a symbolic link"
-            )));
-        }
-        Err(Errno::ACCESS | Errno::PERM) => {
-            return Err(FsCheckError::Invalid(describe_inaccessible_file(
-                dir_fd, file_name, label,
-            )));
-        }
-        Err(Errno::NXIO) => {
-            return Err(FsCheckError::Invalid(format!(
+            ))),
+            Err(Errno::ACCESS | Errno::PERM) => Err(FsCheckError::Invalid(
+                describe_inaccessible_file(dir_fd, file_name, label),
+            )),
+            Err(Errno::NXIO) => Err(FsCheckError::Invalid(format!(
                 "{label} must be a regular file"
-            )));
+            ))),
+            Err(err) => Err(FsCheckError::Io(err.into())),
         }
-        Err(err) => return Err(FsCheckError::Io(err.into())),
-    };
-
-    let stat = fstat(&fd).map_err(|e| FsCheckError::Io(e.into()))?;
-    validate_file_stat(&stat, current_uid(), label).map_err(FsCheckError::Invalid)?;
-    Ok(Some((File::from(fd), stat)))
+    });
+    match opened {
+        Ok((fd, stat)) => Ok(Some((File::from(fd), stat))),
+        Err(FsCheckError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Opens or creates a `0600` private lock file under `dir_fd` (never following symlinks), validates `fstat`,
@@ -228,30 +247,21 @@ fn open_private_lock(
     let flags =
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let mode = Mode::RUSR | Mode::WUSR;
-    let fd = match openat(dir_fd, lock_name, flags, mode) {
-        Ok(fd) => fd,
-        Err(err) if is_symlink_errno(err) => {
-            return Err(FsCheckError::Invalid(format!(
+    let (fd, _) = open_checked(&lock_label, || {
+        match openat(dir_fd, lock_name, flags, mode) {
+            Ok(fd) => Ok(fd),
+            Err(err) if is_symlink_errno(err) => Err(FsCheckError::Invalid(format!(
                 "{lock_label} must not be a symbolic link"
-            )));
-        }
-        Err(Errno::ISDIR | Errno::NXIO) => {
-            return Err(FsCheckError::Invalid(format!(
+            ))),
+            Err(Errno::ISDIR | Errno::NXIO) => Err(FsCheckError::Invalid(format!(
                 "{lock_label} must be a regular file"
-            )));
+            ))),
+            Err(Errno::ACCESS | Errno::PERM) => Err(FsCheckError::Invalid(
+                describe_inaccessible_file(dir_fd, lock_name, &lock_label),
+            )),
+            Err(err) => Err(FsCheckError::Io(err.into())),
         }
-        Err(Errno::ACCESS | Errno::PERM) => {
-            return Err(FsCheckError::Invalid(describe_inaccessible_file(
-                dir_fd,
-                lock_name,
-                &lock_label,
-            )));
-        }
-        Err(err) => return Err(FsCheckError::Io(err.into())),
-    };
-
-    let stat = fstat(&fd).map_err(|e| FsCheckError::Io(e.into()))?;
-    validate_file_stat(&stat, current_uid(), &lock_label).map_err(FsCheckError::Invalid)?;
+    })?;
     Ok(File::from(fd))
 }
 
@@ -272,41 +282,42 @@ pub(crate) fn open_or_create_private_rw_file(
         | OFlags::NONBLOCK;
     let mode = Mode::RUSR | Mode::WUSR;
 
-    let (fd, created) = match openat(dir_fd, file_name, create_flags, mode) {
-        Ok(fd) => (fd, true),
-        Err(Errno::EXIST) => {
-            let open_flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-            let fd = match openat(dir_fd, file_name, open_flags, Mode::empty()) {
-                Ok(fd) => fd,
-                Err(err) if is_symlink_errno(err) => {
-                    return Err(FsCheckError::Invalid(format!(
-                        "{label} must not be a symbolic link"
-                    )));
+    let mut created = false;
+    let (fd, stat) = open_checked(label, || {
+        let not_opened = match openat(dir_fd, file_name, create_flags, mode) {
+            Ok(fd) => {
+                created = true;
+                return Ok(fd);
+            }
+            Err(Errno::EXIST) => {
+                created = false;
+                let open_flags =
+                    OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+                match openat(dir_fd, file_name, open_flags, Mode::empty()) {
+                    Ok(fd) => return Ok(fd),
+                    Err(err) => err,
                 }
-                Err(Errno::ISDIR | Errno::NXIO) => {
-                    return Err(FsCheckError::Invalid(format!(
-                        "{label} must be a regular file"
-                    )));
-                }
-                Err(Errno::ACCESS | Errno::PERM) => {
-                    return Err(FsCheckError::Invalid(describe_inaccessible_file(
-                        dir_fd, file_name, label,
-                    )));
-                }
-                Err(err) => return Err(FsCheckError::Io(err.into())),
-            };
-            (fd, false)
-        }
-        Err(Errno::ACCESS | Errno::PERM) => {
-            return Err(FsCheckError::Invalid(format!(
-                "{label} cannot be created in its directory"
-            )));
-        }
-        Err(err) => return Err(FsCheckError::Io(err.into())),
-    };
-
-    let stat = fstat(&fd).map_err(|e| FsCheckError::Io(e.into()))?;
-    validate_file_stat(&stat, current_uid(), label).map_err(FsCheckError::Invalid)?;
+            }
+            Err(Errno::ACCESS | Errno::PERM) => {
+                return Err(FsCheckError::Invalid(format!(
+                    "{label} cannot be created in its directory"
+                )));
+            }
+            Err(err) => return Err(FsCheckError::Io(err.into())),
+        };
+        Err(match not_opened {
+            err if is_symlink_errno(err) => {
+                FsCheckError::Invalid(format!("{label} must not be a symbolic link"))
+            }
+            Errno::ISDIR | Errno::NXIO => {
+                FsCheckError::Invalid(format!("{label} must be a regular file"))
+            }
+            Errno::ACCESS | Errno::PERM => {
+                FsCheckError::Invalid(describe_inaccessible_file(dir_fd, file_name, label))
+            }
+            err => FsCheckError::Io(err.into()),
+        })
+    })?;
     Ok((File::from(fd), stat, created))
 }
 
@@ -369,6 +380,57 @@ mod tests {
 
         let hard_link = synthetic_file_stat(1000, 0o600, 2);
         assert!(validate_file_stat(&hard_link, 1000, "settings").is_err());
+    }
+
+    #[test]
+    fn a_name_that_was_given_another_file_is_opened_again_a_bounded_number_of_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        // As `openat` leaves it when the file is replaced before `fstat`: open, with no name.
+        let replaced = || {
+            let file = File::create(dir.path().join("old")).unwrap();
+            std::fs::remove_file(dir.path().join("old")).unwrap();
+            OwnedFd::from(file)
+        };
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let named = || OwnedFd::from(File::open(&path).unwrap());
+
+        for times in [0, 1, OPENS - 1] {
+            let mut opens = 0;
+            let (_, stat) = open_checked("settings", || {
+                opens += 1;
+                Ok(if opens <= times { replaced() } else { named() })
+            })
+            .unwrap();
+            assert_eq!((opens, u64::from(stat.st_nlink)), (times + 1, 1));
+        }
+
+        let mut opens = 0;
+        let refused = open_checked("settings", || {
+            opens += 1;
+            Ok(replaced())
+        });
+        assert_eq!(opens, OPENS);
+        assert!(
+            matches!(&refused, Err(FsCheckError::Invalid(cause))
+                if cause == "settings kept being replaced while it was opened"),
+            "{refused:?}"
+        );
+
+        // A hard link is refused the first time.
+        std::fs::hard_link(&path, dir.path().join("other")).unwrap();
+        let mut opens = 0;
+        let refused = open_checked("settings", || {
+            opens += 1;
+            Ok(named())
+        });
+        assert_eq!(opens, 1);
+        assert!(
+            matches!(&refused, Err(FsCheckError::Invalid(cause)) if cause == "settings must not be a link"),
+            "{refused:?}"
+        );
     }
 
     #[test]

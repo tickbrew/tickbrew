@@ -249,6 +249,14 @@ pub(super) struct Request {
     pub body: Map<String, Value>,
 }
 
+impl Request {
+    pub(super) fn is_clx_confirm(&self) -> bool {
+        self.verb == Verb::Exec
+            && self.path == CLX
+            && self.body.get("op").and_then(Value::as_str) == Some("confirm")
+    }
+}
+
 /// Without the body: that of a `confirm` carries the confirmation.
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
