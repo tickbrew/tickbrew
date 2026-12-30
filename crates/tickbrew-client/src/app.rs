@@ -6,7 +6,7 @@ use std::{
 use egui_tiles::Tree;
 
 use crate::{
-    clx::{Clx, Phase},
+    clx::{Clx, ClxChange, Target},
     config::CliConfig,
     control::{Channel, ControlMark, ControlOptions, Host},
     gateway::GatewayWorker,
@@ -56,8 +56,8 @@ impl Host for Window<'_> {
         &self.app.charts
     }
 
-    fn panic_close_idle(&self) -> bool {
-        matches!(self.app.clx.phase(), Phase::Idle)
+    fn clx(&self) -> &Clx {
+        &self.app.clx
     }
 
     fn user_dragging_or_resizing(&self) -> bool {
@@ -65,7 +65,13 @@ impl Host for Window<'_> {
     }
 
     fn apply(&mut self, action: Action, author: &Author) -> bool {
-        self.app.apply_action(action, author, Some(self.ctx))
+        let before = self.app.views_key();
+        let applied = self.app.apply_action(action, author, Some(self.ctx));
+        // The next request of this frame sees what this one changed.
+        if self.app.views_key() != before {
+            self.app.bring_views_up_to_date();
+        }
+        applied
     }
 }
 
@@ -185,6 +191,9 @@ impl TickBrewApp {
         author: &Author,
         ctx: Option<&egui::Context>,
     ) -> bool {
+        if let Action::Clx(change) = action {
+            return self.apply_clx(change, author);
+        }
         let now = Instant::now();
         let outcome = self.state.dispatch_as(action, author, now);
         if outcome.feeds_reset {
@@ -228,6 +237,38 @@ impl TickBrewApp {
             self.start_connect(req, ctx);
         }
         applied
+    }
+
+    fn apply_clx(&mut self, change: ClxChange, author: &Author) -> bool {
+        // Asked before the change: a person's `Start` takes the attempt of an agent.
+        let answers_own = matches!(change, ClxChange::Confirm | ClxChange::Cancel)
+            && *author == Author::User
+            && *self.clx.author() == Author::User;
+        let made = self
+            .clx
+            .change(change, author, &self.state, self.worker.as_ref());
+        if made && answers_own {
+            self.state.agent_selection_seen();
+        }
+        made
+    }
+
+    /// What, when it changes, changes what the views show.
+    fn views_key(&self) -> (u64, u64, Option<String>, String) {
+        (
+            self.state.workspace_generation,
+            self.state.workspace.revision,
+            self.state.selected_account.clone(),
+            self.state.interval.clone(),
+        )
+    }
+
+    /// The feeds and the charts, up to date with the state.
+    fn bring_views_up_to_date(&mut self) {
+        if self.worker.is_some() {
+            self.sync_and_snapshot_feeds(Instant::now());
+        }
+        self.charts.sync_from_state(&self.state, &self.theme);
     }
 
     fn start_connect(&mut self, req: ConnectRequest, ctx: Option<&egui::Context>) {
@@ -390,11 +431,15 @@ impl TickBrewApp {
         }
 
         // Expire an active drag/resize guard when the window is minimized or a logic pass ran
-        // without a following draw pass; never clear `pending_resize_commit` here and never expire
-        // for lack of focus alone, because a visible unfocused window can still be in a drag.
+        // without a following draw pass; never expire for lack of focus alone, because a visible
+        // unfocused window can still be in a drag. A resize that no drawn frame is going to commit
+        // is committed now, before the queue can rebuild the tree and lose it.
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         if minimized || self.logic_frames_without_draw >= 1 {
             self.user_dragging_or_resizing = false;
+            if std::mem::take(&mut self.pending_resize_commit) {
+                self.sync_tree_to_workspace(None);
+            }
         }
         self.logic_frames_without_draw = self.logic_frames_without_draw.saturating_add(1);
 
@@ -404,10 +449,7 @@ impl TickBrewApp {
         self.clx.poll(&self.state, self.worker.as_ref());
         // The queue after them, on a window that is up to date; the save and the watches after it.
         if self.serve_control(ctx) {
-            if self.worker.is_some() {
-                self.sync_and_snapshot_feeds(Instant::now());
-            }
-            self.charts.sync_from_state(&self.state, &self.theme);
+            self.bring_views_up_to_date();
             ctx.request_repaint();
         }
 
@@ -422,7 +464,7 @@ impl TickBrewApp {
         }
 
         if let Some(Ok(channel)) = self.control.as_mut() {
-            channel.publish(&self.state, &self.charts);
+            channel.publish(&self.state, &self.charts, &self.clx);
         }
     }
 
@@ -484,11 +526,12 @@ impl TickBrewApp {
         ui::connect::show(ui, &mut self.state, &self.theme, &mut actions);
         // Last, so that it stays on top of everything that covers the window.
         if let Some(slot) = clx_slot {
+            let target = Target::current(&self.state, self.worker.as_ref());
             ui::clx::show(
                 ui,
                 &mut self.clx,
                 &self.state,
-                self.worker.as_ref(),
+                target,
                 &self.theme,
                 slot,
                 &mut actions,

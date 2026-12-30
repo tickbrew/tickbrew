@@ -12,14 +12,15 @@ use tickbrew_client_core::{
     EngineStatus, StreamStatus, WorkspaceError,
     control::{
         AgentGrant, ApplyCheckError, ControlModule, ControlOperation, ControlRight,
-        ControlSettings, ControlSettingsFile, RecordEntry, RecordOperation, RecordPath,
-        RecordResult, RequiredRight, SettingsLoad, SettingsSnapshot, check_apply_rights,
-        check_operation, required_rights, required_rights_for_apply,
+        ControlSettings, ControlSettingsFile, RecordOperation, RecordResult, RequiredRight,
+        SettingsLoad, SettingsSnapshot, check_apply_rights, check_operation, required_rights,
+        required_rights_for_apply,
     },
 };
 
 use super::{
     ControlMark, ControlOptions,
+    clx::{self, AgentClose},
     conn::{Conn, Pending, Refusal, Shared, locked},
     ops::{self, Request, ResolvedOp, Target, Verb},
     record::Recorder,
@@ -30,6 +31,7 @@ use super::{
 };
 use crate::{
     adapter::RangeCheck,
+    clx::{Clx, Phase},
     rules::OrderFilter,
     state::{Action, AppState, Author, ConnectionState, ReconnectAttempt, WorkspaceStatus},
     theme::ThemeMode,
@@ -43,7 +45,10 @@ const AT_THE_END: Duration = Duration::from_millis(200);
 pub(crate) trait Host {
     fn state(&self) -> &AppState;
     fn charts(&self) -> &Charts;
-    fn panic_close_idle(&self) -> bool;
+    fn clx(&self) -> &Clx;
+    fn panic_close_idle(&self) -> bool {
+        matches!(self.clx().phase(), Phase::Idle)
+    }
     fn user_dragging_or_resizing(&self) -> bool;
     /// The function through which the window applies its own actions. Returns `false` if the
     /// action was refused by the target (for example a chart range rejected by the chart library).
@@ -53,6 +58,7 @@ pub(crate) trait Host {
 enum WatchTarget {
     Session,
     Window,
+    Clx,
     Workspace,
     WorkspaceView(String),
     ClientView { id: String, module: ControlModule },
@@ -185,6 +191,27 @@ impl WindowSourceKey {
     }
 }
 
+/// What `client:/clx` is built from, apart from what never changes in a run.
+#[derive(PartialEq, Eq)]
+struct ClxSourceKey {
+    revision: u64,
+    session: Option<(String, String)>,
+    closes_ns: Option<u64>,
+}
+
+impl ClxSourceKey {
+    fn capture(state: &AppState, clx: &Clx, close: &AgentClose) -> Self {
+        Self {
+            revision: clx.revision(),
+            session: match &state.connection {
+                ConnectionState::Connected { server, user } => Some((server.clone(), user.clone())),
+                _ => None,
+            },
+            closes_ns: close.closes_ns(clx),
+        }
+    }
+}
+
 enum CachedClientView {
     Chart(ChartSnapshot),
     Value(Value),
@@ -213,6 +240,7 @@ struct PublishCache {
     next_version: u64,
     session: Option<CachedEntry<SessionSourceKey, Value>>,
     window: Option<CachedEntry<WindowSourceKey, Value>>,
+    clx: Option<CachedEntry<ClxSourceKey, Value>>,
     workspace: Option<CachedEntry<WorkspaceSourceKey, Value>>,
     workspace_views: HashMap<String, CachedEntry<WorkspaceSourceKey, Option<(Value, Value)>>>,
     client_views:
@@ -290,6 +318,22 @@ impl PublishCache {
             });
         }
         let entry = self.window.as_ref().expect("populated");
+        (entry.version, &entry.value)
+    }
+
+    fn clx(&mut self, state: &AppState, clx: &Clx, close: &AgentClose) -> (u64, &Value) {
+        let key = ClxSourceKey::capture(state, clx, close);
+        if self.clx.as_ref().is_none_or(|entry| entry.key != key) {
+            let value = close.state_of(state, clx);
+            let version = self.bump_version();
+            self.clx = Some(CachedEntry {
+                checked_frame: self.frame,
+                version,
+                key,
+                value,
+            });
+        }
+        let entry = self.clx.as_ref().expect("populated");
         (entry.version, &entry.value)
     }
 
@@ -415,14 +459,15 @@ impl PublishCache {
 }
 
 pub(crate) struct Channel {
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     runtime: Option<tokio::runtime::Runtime>,
     socket: Socket,
     /// The settings as last read, or why they could not be.
-    settings: Result<SettingsSnapshot, String>,
+    pub(super) settings: Result<SettingsSnapshot, String>,
     watches: Vec<Watch>,
     cache: PublishCache,
-    clx: bool,
+    /// The panic close of agents.
+    pub(super) close: AgentClose,
 }
 
 fn read_target(
@@ -430,9 +475,12 @@ fn read_target(
     grant: &AgentGrant,
     state: &AppState,
     charts: &Charts,
+    control_clx: bool,
 ) -> Option<Value> {
     match target {
-        Target::Root => Some(ops::permitted(grant, state)),
+        Target::Root => Some(ops::permitted(grant, state, control_clx)),
+        // It is of the panic close, not of the state: see `Channel::one`.
+        Target::Clx => None,
         Target::Session => Some(session::state_of(state)),
         Target::Window => Some(window::state_of(state)),
         Target::Workspace => Some(workspace::document_of(state)),
@@ -473,7 +521,7 @@ fn loaded(settings: &Result<SettingsSnapshot, String>) -> Option<&ControlSetting
 
 /// The rights of the agent of `conn`, if the settings still have it with the token it connected
 /// with.
-fn grant<'a>(
+pub(super) fn grant<'a>(
     settings: &'a Result<SettingsSnapshot, String>,
     conn: &Conn,
 ) -> Option<&'a AgentGrant> {
@@ -626,7 +674,7 @@ impl Channel {
             settings,
             watches: Vec::new(),
             cache: PublishCache::default(),
-            clx: options.clx,
+            close: AgentClose::new(options.clx),
         })
     }
 
@@ -640,7 +688,18 @@ impl Channel {
     }
 
     pub(crate) fn clx_allowed(&self) -> bool {
-        self.clx
+        self.close.allowed
+    }
+
+    /// Asks for a frame once `wait` has passed: a deadline is met also while the window is hidden.
+    pub(super) fn wake_after(&self, wait: Duration) {
+        if let Some(runtime) = &self.runtime {
+            let wake = Arc::clone(&self.shared.wake);
+            runtime.spawn(async move {
+                tokio::time::sleep(wait).await;
+                wake();
+            });
+        }
     }
 
     pub(crate) fn queued(&self) -> usize {
@@ -672,7 +731,7 @@ impl Channel {
     /// Reads the settings again if they changed, and closes the connections they do not allow.
     /// Every connection is looked at every time: one may be registered after the settings that let
     /// it in were replaced.
-    fn refresh(&mut self) {
+    pub(super) fn refresh(&mut self) {
         let connections = locked(&self.shared.connections).clone();
         let unchanged = self
             .settings
@@ -697,9 +756,10 @@ impl Channel {
     /// date.
     pub(crate) fn serve(&mut self, host: &mut dyn Host) -> bool {
         let began = Instant::now();
+        // Before the queue: what a person or the Gateway did since the last frame.
+        let mut applied = self.follow_clx(host);
         let limits = &self.shared.limits;
         let (most, time) = (limits.frame_requests.max(1), limits.frame_time);
-        let mut applied = false;
         for taken in 0..self.shared.queued().min(most) {
             if taken > 0 && began.elapsed() >= time {
                 break;
@@ -712,7 +772,10 @@ impl Channel {
                 continue;
             }
             self.refresh();
-            applied |= self.one(pending, host);
+            if self.one(pending, host) {
+                applied = true;
+                self.follow_clx(host);
+            }
         }
         applied || self.shared.queued() > 0
     }
@@ -753,7 +816,20 @@ impl Channel {
                     );
                     return false;
                 }
+                if operation == ControlOperation::ClxConfirm && !self.close.allowed {
+                    self.shared.turn_down_with(
+                        &conn,
+                        &request,
+                        record_op,
+                        rights,
+                        Refusal::FORBIDDEN,
+                    );
+                    return false;
+                }
                 match request.verb {
+                    Verb::Exec if target == Target::Clx => {
+                        self.exec_clx(&conn, &request, operation, host)
+                    }
                     Verb::Exec => {
                         self.exec_static(&conn, &request, &grant, &target, operation, host)
                     }
@@ -772,8 +848,18 @@ impl Channel {
                         false
                     }
                     Verb::Read => {
-                        let Some(value) = read_target(&target, &grant, host.state(), host.charts())
-                        else {
+                        let value = if target == Target::Clx {
+                            Some(self.close.state_of(host.state(), host.clx()))
+                        } else {
+                            read_target(
+                                &target,
+                                &grant,
+                                host.state(),
+                                host.charts(),
+                                self.close.allowed,
+                            )
+                        };
+                        let Some(value) = value else {
                             self.shared.turn_down_with(
                                 &conn,
                                 &request,
@@ -802,6 +888,7 @@ impl Channel {
         let (watch_target, watch_state) = match target {
             Target::Session => (WatchTarget::Session, WatchState::Value(None)),
             Target::Window => (WatchTarget::Window, WatchState::Value(None)),
+            Target::Clx => (WatchTarget::Clx, WatchState::Value(None)),
             Target::Workspace => (WatchTarget::Workspace, WatchState::Value(None)),
             Target::WorkspaceView(view_id) => (
                 WatchTarget::WorkspaceView(view_id),
@@ -870,23 +957,7 @@ impl Channel {
                 .turn_down_with(conn, request, record_op, rights, refusal);
             return false;
         }
-        let path = RecordPath::parse(&request.path);
-        let dispatched = self.shared.recorder.dispatched(RecordEntry::dispatched(
-            RecordEntry::now_ns(),
-            std::process::id(),
-            conn.agent.clone(),
-            path.clone(),
-            record_op,
-            rights.clone(),
-        ));
-        let Some(outcome) = dispatched else {
-            conn.refuse(
-                request.id,
-                Refusal::new(
-                    RecordResult::Unavailable,
-                    "the request could not be recorded, so it was not applied",
-                ),
-            );
+        let Some(owed) = self.shared.dispatch(conn, request, record_op, rights) else {
             return false;
         };
         if !host.apply(action, &Author::Agent(conn.agent.clone())) {
@@ -894,27 +965,11 @@ impl Channel {
                 RecordResult::Invalid,
                 "the chart refused the requested range",
             );
-            outcome.write(RecordEntry::outcome(
-                RecordEntry::now_ns(),
-                std::process::id(),
-                conn.agent.clone(),
-                path,
-                record_op,
-                rights,
-                refusal.result,
-            ));
+            owed.settle(refusal.result);
             conn.refuse(request.id, refusal);
             return false;
         }
-        outcome.write(RecordEntry::outcome(
-            RecordEntry::now_ns(),
-            std::process::id(),
-            conn.agent.clone(),
-            path,
-            record_op,
-            rights,
-            RecordResult::Ok,
-        ));
+        owed.settle(RecordResult::Ok);
         conn.answer(request.id, json!({}));
         true
     }
@@ -1032,38 +1087,17 @@ impl Channel {
             return false;
         }
 
-        let path = RecordPath::parse(&request.path);
-        let dispatched = self.shared.recorder.dispatched(RecordEntry::dispatched(
-            RecordEntry::now_ns(),
-            std::process::id(),
-            conn.agent.clone(),
-            path.clone(),
-            RecordOperation::Apply,
-            rights.clone(),
-        ));
-        let Some(outcome) = dispatched else {
-            conn.refuse(
-                request.id,
-                Refusal::new(
-                    RecordResult::Unavailable,
-                    "the request could not be recorded, so it was not applied",
-                ),
-            );
+        let Some(owed) = self
+            .shared
+            .dispatch(conn, request, RecordOperation::Apply, rights)
+        else {
             return false;
         };
         host.apply(
             Action::ApplyWorkspace { ops },
             &Author::Agent(conn.agent.clone()),
         );
-        outcome.write(RecordEntry::outcome(
-            RecordEntry::now_ns(),
-            std::process::id(),
-            conn.agent.clone(),
-            path,
-            RecordOperation::Apply,
-            rights,
-            RecordResult::Ok,
-        ));
+        owed.settle(RecordResult::Ok);
         conn.answer(
             request.id,
             json!({
@@ -1078,12 +1112,13 @@ impl Channel {
     /// Each unique target is built at most once per frame across all watches, and skipped when
     /// its cheap source fingerprint (shared `Arc`s, workspace revision/generation, stream statuses)
     /// has not changed since the previous frame.
-    pub(crate) fn publish(&mut self, state: &AppState, charts: &Charts) {
+    pub(crate) fn publish(&mut self, state: &AppState, charts: &Charts, clx: &Clx) {
         self.refresh();
         let backlog = self.shared.limits.watch_backlog;
         let settings = &self.settings;
         let shared = &self.shared;
         let cache = &mut self.cache;
+        let close = &self.close;
         cache.frame = cache.frame.wrapping_add(1).max(1);
         let open = locked(&shared.connections).clone();
         self.watches.retain_mut(|watch| {
@@ -1148,6 +1183,20 @@ impl Channel {
                 }
                 (WatchTarget::Window, WatchState::Value(last)) => {
                     let (version, next) = cache.window(state);
+                    if watch.seen_version == Some(version) {
+                        None
+                    } else {
+                        watch.seen_version = Some(version);
+                        if last.as_ref() == Some(next) {
+                            None
+                        } else {
+                            *last = Some(next.clone());
+                            Some(next.clone())
+                        }
+                    }
+                }
+                (WatchTarget::Clx, WatchState::Value(last)) => {
+                    let (version, next) = cache.clx(state, clx, close);
                     if watch.seen_version == Some(version) {
                         None
                     } else {
@@ -1250,6 +1299,13 @@ impl Channel {
         if !self
             .watches
             .iter()
+            .any(|w| matches!(w.target, WatchTarget::Clx))
+        {
+            self.cache.clx = None;
+        }
+        if !self
+            .watches
+            .iter()
             .any(|w| matches!(w.target, WatchTarget::Workspace))
         {
             self.cache.workspace = None;
@@ -1273,6 +1329,7 @@ impl Drop for Channel {
         for conn in connections {
             self.shared.close(&conn, RecordResult::Unavailable);
         }
+        clx::at_the_end(&mut self.close);
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(AT_THE_END);
         }
@@ -1299,6 +1356,7 @@ mod tests {
     const SIM_2: &str = "adapter:/sim/demo/SIM-002";
 
     struct Window {
+        clx: Clx,
         state: AppState,
         charts: Charts,
         applied: usize,
@@ -1313,8 +1371,8 @@ mod tests {
             &self.charts
         }
 
-        fn panic_close_idle(&self) -> bool {
-            true
+        fn clx(&self) -> &Clx {
+            &self.clx
         }
 
         fn user_dragging_or_resizing(&self) -> bool {
@@ -1378,6 +1436,7 @@ mod tests {
             dir,
             channel,
             window: Window {
+                clx: Clx::default(),
                 state,
                 charts: Charts::default(),
                 applied: 0,
@@ -1451,9 +1510,11 @@ mod tests {
         settings(rig.dir.path())
             .remove_agent(&AgentName::parse("helper").unwrap())
             .unwrap();
-        rig.channel.publish(&rig.window.state, &rig.window.charts);
+        rig.channel
+            .publish(&rig.window.state, &rig.window.charts, &rig.window.clx);
         rig.register(&conn);
-        rig.channel.publish(&rig.window.state, &rig.window.charts);
+        rig.channel
+            .publish(&rig.window.state, &rig.window.charts, &rig.window.clx);
         assert_eq!(rig.open(), 0);
         assert!(stopped(&conn));
     }
@@ -1614,7 +1675,8 @@ mod tests {
         }
 
         // Frame 1: each target is built ONCE, even with multiple watches!
-        rig.channel.publish(&rig.window.state, &rig.window.charts);
+        rig.channel
+            .publish(&rig.window.state, &rig.window.charts, &rig.window.clx);
         assert_eq!(rig.channel.cache.builds.workspace, 1);
         assert_eq!(rig.channel.cache.builds.client_view, 1);
         assert_eq!(rig.channel.cache.builds.window, 1);
@@ -1626,8 +1688,10 @@ mod tests {
         }
 
         // Frame 2 & 3 with NO source changes: ZERO additional builds!
-        rig.channel.publish(&rig.window.state, &rig.window.charts);
-        rig.channel.publish(&rig.window.state, &rig.window.charts);
+        rig.channel
+            .publish(&rig.window.state, &rig.window.charts, &rig.window.clx);
+        rig.channel
+            .publish(&rig.window.state, &rig.window.charts, &rig.window.clx);
         assert_eq!(rig.channel.cache.builds.workspace, 1);
         assert_eq!(rig.channel.cache.builds.client_view, 1);
         assert_eq!(rig.channel.cache.builds.window, 1);
@@ -1638,7 +1702,8 @@ mod tests {
             .set_module_rights(&other_name, ControlModule::Workspace, ControlRights::NONE)
             .unwrap();
         rig.window.state.workspace.revision += 1;
-        rig.channel.publish(&rig.window.state, &rig.window.charts);
+        rig.channel
+            .publish(&rig.window.state, &rig.window.charts, &rig.window.clx);
         assert_eq!(rig.channel.cache.builds.workspace, 2);
         assert_eq!(rig.channel.cache.builds.client_view, 1);
         assert_eq!(rig.channel.cache.builds.window, 1);

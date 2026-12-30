@@ -12,6 +12,8 @@ use tickbrew_client_core::control::{default_record_path, default_settings_path};
 #[cfg(unix)]
 mod channel;
 #[cfg(unix)]
+mod clx;
+#[cfg(unix)]
 mod conn;
 #[cfg(unix)]
 mod ops;
@@ -46,6 +48,10 @@ pub struct ControlLimits {
     pub frame_requests: usize,
     /// Time after which the UI thread takes no more requests in this frame. It always takes one.
     pub frame_time: Duration,
+    /// For the settings of an agent's `open` to be read, after which the attempt is given up.
+    pub clx_opening: Duration,
+    /// How long the confirmation of an agent stays, counted from when it is up.
+    pub clx_confirmation: Duration,
 }
 
 impl Default for ControlLimits {
@@ -57,6 +63,8 @@ impl Default for ControlLimits {
             watch_backlog: 256,
             frame_requests: 16,
             frame_time: Duration::from_millis(20),
+            clx_opening: Duration::from_secs(30),
+            clx_confirmation: Duration::from_secs(30),
         }
     }
 }
@@ -113,6 +121,7 @@ mod unsupported {
 
     use super::{ControlMark, ControlOptions};
     use crate::{
+        clx::{Clx, Phase},
         state::{Action, AppState, Author},
         ui::chart::Charts,
     };
@@ -120,7 +129,10 @@ mod unsupported {
     pub(crate) trait Host {
         fn state(&self) -> &AppState;
         fn charts(&self) -> &Charts;
-        fn panic_close_idle(&self) -> bool;
+        fn clx(&self) -> &Clx;
+        fn panic_close_idle(&self) -> bool {
+            matches!(self.clx().phase(), Phase::Idle)
+        }
         fn user_dragging_or_resizing(&self) -> bool;
         fn apply(&mut self, action: Action, author: &Author) -> bool;
     }
@@ -143,7 +155,7 @@ mod unsupported {
             match *self {}
         }
 
-        pub(crate) fn publish(&mut self, _state: &AppState, _charts: &Charts) {
+        pub(crate) fn publish(&mut self, _state: &AppState, _charts: &Charts, _clx: &Clx) {
             match *self {}
         }
 

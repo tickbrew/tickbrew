@@ -8,25 +8,24 @@ use egui::{
     Ui, WidgetInfo, pos2, text::LayoutJob, vec2,
 };
 use tickbrew_client_core::{
-    Authority, CloseResult, CloseVerdict, ClxSettings, PanicCloseOutcome, PanicCloseReport,
-    StreamStatus,
+    Authority, CloseResult, ClxSettings, PanicCloseOutcome, PanicCloseReport, StreamStatus,
 };
 
 use crate::{
-    clx::{Clx, Finished, Phase, Target},
-    gateway::GatewayWorker,
+    clx::{Clx, ClxChange, Finished, Phase, Target, Verdict, explanation, unknown_command_id},
     rules::{account_parts_from_path, open_positions_count, working_orders_count},
-    state::{Action, AppState, ConnectionState},
+    state::{Action, AppState, Author, ConnectionState},
     theme::Theme,
     ui::paint_close_icon,
 };
 
-#[allow(clippy::too_many_arguments)]
+/// Draws the panic close. What a person asks of it here goes to `actions`, and is applied by the window through the
+/// function an agent's request goes through.
 pub fn show(
     ui: &mut Ui,
     clx: &mut Clx,
     state: &AppState,
-    gateway: Option<&GatewayWorker>,
+    target: Option<Target>,
     theme: &Theme,
     slot: Rect,
     actions: &mut Vec<Action>,
@@ -35,20 +34,19 @@ pub fn show(
     if let Some(finished) = clx.finished()
         && result_panel(&ctx, finished, state, theme)
     {
-        clx.dismiss();
+        actions.push(Action::Clx(ClxChange::Dismiss));
     }
-    let current = Target::current(state, gateway);
-    if button(&ctx, clx.phase(), current, theme, slot) {
+    if button(&ctx, clx, target, theme, slot) {
         // Nothing stays open over the account while it is being closed.
         actions.push(Action::CloseSymbolSearch);
         actions.push(Action::CloseConnectForm);
-        clx.start(state, gateway);
+        actions.push(Action::Clx(ClxChange::Start));
         ctx.request_repaint();
     }
     if let Phase::Confirming { target, settings } = clx.phase() {
-        match confirmation(&ctx, target, *settings, state, theme) {
-            Some(true) => clx.confirm(state, gateway),
-            Some(false) => clx.cancel(),
+        match confirmation(&ctx, clx, target, *settings, state, theme) {
+            Some(true) => actions.push(Action::Clx(ClxChange::Confirm)),
+            Some(false) => actions.push(Action::Clx(ClxChange::Cancel)),
             None => {}
         }
     }
@@ -66,11 +64,24 @@ pub fn show(
 /// The button, over the place the top bar keeps for it and above whatever covers the window.
 fn button(
     ctx: &egui::Context,
-    phase: &Phase,
+    clx: &Clx,
     current: Option<Target>,
     theme: &Theme,
     slot: Rect,
 ) -> bool {
+    // A person always wins: over an agent's attempt that is not sent, the button is the idle one.
+    let replaceable = clx.replaceable();
+    // Above the dialog of an agent's confirmation, which covers the rest of the window.
+    let order = if replaceable && matches!(clx.phase(), Phase::Confirming { .. }) {
+        Order::Tooltip
+    } else {
+        Order::Foreground
+    };
+    let phase = if replaceable {
+        &Phase::Idle
+    } else {
+        clx.phase()
+    };
     let (title, text, hint) = match phase {
         Phase::Idle => match &current {
             Some(target) => (
@@ -114,7 +125,7 @@ fn button(
         None => "Panic close".to_owned(),
     };
     Area::new(Id::unique("tickbrew_clx_button"))
-        .order(Order::Foreground)
+        .order(order)
         .fixed_pos(slot.min)
         .constrain(false)
         .fade_in(false)
@@ -209,8 +220,8 @@ fn dialog(id: &'static str, theme: &Theme) -> Modal {
 }
 
 /// A dialog's two buttons, the safe one with the focus. `Some(true)` for the other one, `Some(false)` for the safe one
-/// or Esc.
-fn choice(ui: &mut Ui, theme: &Theme, safe: &str, danger: &str) -> Option<bool> {
+/// or Esc. `question` tells one question from the next, so that the focus of one is never left on the next.
+fn choice(ui: &mut Ui, theme: &Theme, safe: &str, danger: &str, question: u64) -> Option<bool> {
     let mut answer = None;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let size = vec2(0.0, theme.sizes.input_height);
@@ -232,7 +243,7 @@ fn choice(ui: &mut Ui, theme: &Theme, safe: &str, danger: &str) -> Option<bool> 
                 .min_size(vec2(theme.sizes.panic_slot_width, size.y)),
         );
         // Focus once, when the dialog appears; Tab moves it from there.
-        let focused = ui.scope_id().with("focused");
+        let focused = ui.scope_id().with(("focused", question));
         if !ui
             .data(|d| d.get_temp::<u64>(focused))
             .is_some_and(|frame| frame + 1 >= ui.ctx().cumulative_frame_nr())
@@ -294,6 +305,7 @@ fn note(ui: &mut Ui, theme: &Theme, text: impl Into<String>) {
 
 fn confirmation(
     ctx: &egui::Context,
+    clx: &Clx,
     target: &Target,
     settings: ClxSettings,
     state: &AppState,
@@ -319,6 +331,9 @@ fn confirmation(
             ui.set_width(theme.sizes.clx_dialog_width);
             ui.spacing_mut().item_spacing.y = theme.spacing.md;
             heading(ui, theme, format!("Panic close {}?", target.title));
+            if let Author::Agent(name) = clx.author() {
+                line(ui, theme, format!("Opened by the agent {name}."));
+            }
             let (broker, environment, number) = account_parts_from_path(&target.account);
             egui::Grid::new("tickbrew_clx_account")
                 .num_columns(2)
@@ -338,7 +353,7 @@ fn confirmation(
             line(ui, theme, scope);
             note(ui, theme, known(state));
             ui.add_space(theme.spacing.sm);
-            choice(ui, theme, "Cancel", close)
+            choice(ui, theme, "Cancel", close, clx.attempt())
         })
         .inner
 }
@@ -391,7 +406,7 @@ fn close_question(ctx: &egui::Context, target: &Target, theme: &Theme) -> Option
                 "The request was handed over and is not withdrawn. If this window closes, its result will not be shown here: check the positions and orders of this account.",
             );
             ui.add_space(theme.spacing.sm);
-            choice(ui, theme, "Keep open", "Close anyway")
+            choice(ui, theme, "Keep open", "Close anyway", 0)
         })
         .inner
 }
@@ -409,51 +424,14 @@ fn verdict(
     outcome: &PanicCloseOutcome,
     theme: &Theme,
 ) -> (&'static str, egui::Color32, Mark, String) {
-    let unknown = |detail: String| {
-        (
-            "Outcome unknown",
-            theme.colors.warning,
-            Mark::Question,
-            detail,
-        )
+    let verdict = Verdict::of(outcome);
+    let (color, mark) = match verdict {
+        Verdict::NothingSent | Verdict::Refused => (theme.colors.down, Mark::Cross),
+        Verdict::Unknown => (theme.colors.warning, Mark::Question),
+        Verdict::NotEverythingClosed => (theme.colors.down, Mark::Alert),
+        Verdict::Done { .. } => (theme.colors.up, Mark::Check),
     };
-    const CHECK: &str = "What happened is not known and nothing was resent. Check the positions and orders of this account.";
-    match outcome {
-        PanicCloseOutcome::NotSent { cause } => (
-            "Nothing was sent",
-            theme.colors.down,
-            Mark::Cross,
-            format!("Nothing was done on the account: {cause}"),
-        ),
-        PanicCloseOutcome::Refused { code, message } => (
-            "Refused",
-            theme.colors.down,
-            Mark::Cross,
-            format!("Nothing was done. The Gateway answered {code}: {message}"),
-        ),
-        PanicCloseOutcome::Unknown { cause, .. } => unknown(format!("{CHECK}\nCause: {cause}")),
-        PanicCloseOutcome::Answered(report) => match report.verdict() {
-            CloseVerdict::Unknown => unknown(CHECK.to_owned()),
-            CloseVerdict::NotEverythingClosed => (
-                "Not everything closed",
-                theme.colors.down,
-                Mark::Alert,
-                "Some orders or positions are still open. Check the positions and orders of this account."
-                    .to_owned(),
-            ),
-            CloseVerdict::Done { left_external } => (
-                "Done",
-                theme.colors.up,
-                Mark::Check,
-                match left_external {
-                    _ if report.results.is_empty() => "There was nothing to close.".to_owned(),
-                    0 => "The Gateway reports nothing left to close.".to_owned(),
-                    1 => "1 item opened outside TickBrew was left open.".to_owned(),
-                    n => format!("{n} items opened outside TickBrew were left open."),
-                },
-            ),
-        },
-    }
+    (verdict.words(), color, mark, explanation(outcome))
 }
 
 fn mark(ui: &mut Ui, theme: &Theme, color: egui::Color32, mark: Mark) {
@@ -492,7 +470,9 @@ fn mark(ui: &mut Ui, theme: &Theme, color: egui::Color32, mark: Mark) {
 
 /// The answer to a panic close, under the top bar. Returns whether the user dismissed it.
 fn result_panel(ctx: &egui::Context, finished: &Finished, state: &AppState, theme: &Theme) -> bool {
-    let Finished { target, outcome } = finished;
+    let Finished {
+        target, outcome, ..
+    } = finished;
     // The server and user are named when the answer is not of the connection in sight.
     let here = matches!(
         &state.connection,
@@ -507,13 +487,7 @@ fn result_panel(ctx: &egui::Context, finished: &Finished, state: &AppState, them
         PanicCloseOutcome::Answered(report) => Some(report),
         _ => None,
     };
-    let command_id = match outcome {
-        PanicCloseOutcome::Unknown { command_id, .. } => Some(command_id),
-        PanicCloseOutcome::Answered(report) if report.verdict() == CloseVerdict::Unknown => {
-            Some(&report.command_id)
-        }
-        _ => None,
-    };
+    let command_id = unknown_command_id(outcome);
     let mut dismissed = false;
     Area::new(Id::unique("tickbrew_clx_result"))
         .order(Order::Foreground)
@@ -582,7 +556,7 @@ fn result_panel(ctx: &egui::Context, finished: &Finished, state: &AppState, them
                                 WidgetInfo::labeled(Role::Button, true, "Copy command id")
                             });
                             if copy.clicked() {
-                                ui.ctx().copy_text(id.clone());
+                                ui.ctx().copy_text(id.to_owned());
                             }
                         });
                     }
