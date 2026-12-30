@@ -86,3 +86,7 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-29,V1,delicate,batch,gemini-neon,high,,5,,pass,orchestrator,0,0,0,c0f1066,
 2026-12-29,V2,delicate,unit,claude-sonnet,high,2435,37,,pass,gemini-neon,1,2,4,258993c,two surfaces were missing in the prompt
 2026-12-29,V2,delicate,batch,claude-sonnet,high,515,24,,pass,gemini-neon,0,0,1,2181da0,recheck of the blocker and the two majors only
+2026-12-29,V3b,delicate,unit,gemini-neon,high,2669,25,,pass,claude-sonnet,0,2,3,d79f01c,first launch wrote nothing (a surface was missing); 6 of the minutes are four older tests outside the first surfaces
+2026-12-29,V3b,delicate,batch,gemini-neon,high,1222,10,,pass,claude-sonnet,0,1,1,379ff1e,the new major came with the removal of a check
+2026-12-29,V3b,delicate,batch,gemini-neon,high,611,8,,pass,orchestrator,0,0,0,6c0b49d,
+2026-12-29,V3,delicate,unit,claude-sonnet,high,1268,13,214,pass,gemini-neon,1,2,4,9f077ce,the blocker was asked for by the prompt
