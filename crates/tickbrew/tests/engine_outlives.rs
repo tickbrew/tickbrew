@@ -340,6 +340,86 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
+/// Parses the leading UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`, optionally ANSI-bolded)
+/// of a NautilusTrader `engine.log` line into nanoseconds since the Unix epoch.
+fn log_timestamp_ns(line: &str) -> Option<u64> {
+    let token = line.split_whitespace().next()?;
+    let token = token.strip_prefix("\x1b[1m").unwrap_or(token);
+    let token = token.strip_suffix("\x1b[0m").unwrap_or(token);
+    let ts = token.strip_suffix('Z')?;
+    let (date, time) = ts.split_once('T')?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, frac) = match time.split_once('.') {
+        Some((hms, frac)) => (hms, frac),
+        None => (time, ""),
+    };
+    let mut t = hms.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let minute: u64 = t.next()?.parse().ok()?;
+    let second: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 || frac.len() > 9 {
+        return None;
+    }
+    let nanos: u64 = if frac.is_empty() {
+        0
+    } else {
+        let raw: u64 = frac.parse().ok()?;
+        raw * 10u64.pow((9 - frac.len()) as u32)
+    };
+    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let secs = u64::try_from(days).ok()? * 86_400 + hour * 3_600 + minute * 60 + second;
+    secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+/// Every acting command in `expected` was read once by the engine, no acting command was read twice, and
+/// the set of acting command ids (`query_command` and `ping` excluded) in the log is exactly `expected`.
+fn assert_exact_commands(log: &std::path::Path, expected: &[&str]) {
+    assert_no_command_twice(log, expected);
+    let mut actual = BTreeSet::new();
+    for line in engine_lines(log) {
+        let ty = line["type"].as_str();
+        if matches!(ty, Some("query_command" | "ping")) {
+            continue;
+        }
+        assert!(
+            matches!(
+                ty,
+                Some(
+                    "submit_order"
+                        | "modify_order"
+                        | "close_position"
+                        | "keep_side"
+                        | "set_account_settings"
+                        | "cancel_order"
+                        | "cancel_external_order"
+                        | "panic_close"
+                )
+            ),
+            "unexpected command log entry type: {line}"
+        );
+        actual.insert(line["command_id"].as_str().unwrap().to_ascii_lowercase());
+    }
+    let expected_set: BTreeSet<String> =
+        expected.iter().map(|id| id.to_ascii_lowercase()).collect();
+    assert_eq!(
+        actual, expected_set,
+        "acting command ids in log must match exactly what the test sent"
+    );
+}
+
 /// `client_order_id`s submitted to `nautilus_execution::engine` in `engine.log`, in order.
 fn submitted_orders(log: &str) -> Vec<(String, String)> {
     log.lines()
@@ -374,8 +454,8 @@ fn command_log_has(path: &std::path::Path, id: &str) -> bool {
 #[test]
 fn a_held_stop_crossed_while_no_server_runs_fills_and_closes_once() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // 6 s at 100.00 for setup + SIGKILL, then 98.00 crosses the 99.00 sell stop while nobody listens.
-    let script = "100.00\n".repeat(60) + &"98.00\n".repeat(2000);
+    // 15 s at 100.00 for setup + SIGKILL, then 98.00 crosses the 99.00 sell stop while nobody listens.
+    let script = "100.00\n".repeat(150) + &"98.00\n".repeat(2000);
     let scratch = Scratch::with_scripts(&[("SYN", script)], None);
     let mut first = scratch.ready();
     let addr1 = first.addr();
@@ -411,10 +491,6 @@ fn a_held_stop_crossed_while_no_server_runs_fills_and_closes_once() {
     );
     first.kill();
     let killed_at = unix_ns();
-    assert!(
-        !scratch.engine_log().contains("OrderReleased("),
-        "price crossed before server death"
-    );
     assert!(pid_alive(engine), "engine must outlive SIGKILL of serve");
 
     // Wait by observing the engine log (no fixed sleep): outliving notice, release, fill and flat position.
@@ -423,23 +499,30 @@ fn a_held_stop_crossed_while_no_server_runs_fills_and_closes_once() {
             .engine_log()
             .contains("standard input closed; outliving parent")
     });
-    let deadline = Instant::now() + LIMIT;
-    loop {
+    let deadline = Instant::now() + LIMIT + Duration::from_secs(15);
+    let release_line = loop {
         let log = scratch.engine_log();
-        if log.contains("OrderReleased(")
-            && log.contains(&stop_coid)
+        if let Some(release) = log
+            .lines()
+            .find(|l| l.contains("OrderReleased(") && l.contains(&stop_coid))
             && fills_by_order(&log).contains_key(&stop_coid)
             && log.contains("SYN.SIM1 net_position=0")
         {
-            break;
+            break release.to_owned();
         }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for held stop release/fill/close (stop_coid={stop_coid}); engine.log:\n{log}"
         );
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
     let crossed_at = unix_ns();
+    let released_at = log_timestamp_ns(&release_line)
+        .unwrap_or_else(|| panic!("missing ISO-8601 timestamp on release line: {release_line}"));
+    assert!(
+        killed_at < released_at && released_at < crossed_at,
+        "stop crossing must occur after server death and before reconnect: killed_at={killed_at}, released_at={released_at}, crossed_at={crossed_at}, line={release_line}"
+    );
     assert!(pid_alive(engine));
 
     let mut second = scratch.ready();
@@ -501,7 +584,7 @@ fn a_held_stop_crossed_while_no_server_runs_fills_and_closes_once() {
     );
     assert_eq!(fills.get(&stop_coid).map(BTreeSet::len), Some(1));
 
-    assert_no_command_twice(&scratch.command_log(), &[ID_A, ID_B]);
+    assert_exact_commands(&scratch.command_log(), &[ID_A, ID_B]);
     assert_eq!(second.stop(), Some(0), "{}", second.said());
     wait_until("no engine left", || scratch.engines().is_empty());
 }
@@ -518,7 +601,8 @@ fn orders_on_their_way_when_server_is_killed_are_settled_by_the_engine() {
 
     // Open a position so a close can fill and a second close on the same position is refused by the engine.
     submit(addr1, ID_A, json!({"order_type":"market"}));
-    wait_order(addr1, ID_A, "filled");
+    let opened = wait_order(addr1, ID_A, "filled");
+    let open_coid = opened["client_order_id"].as_str().unwrap().to_owned();
     let positions = get(addr1, &format!("{SIM_1}/positions"))["positions"].clone();
     assert_eq!(positions.as_array().unwrap().len(), 1, "{positions}");
     let pos_id = positions[0]["position_id"].as_str().unwrap().to_owned();
@@ -603,6 +687,7 @@ fn orders_on_their_way_when_server_is_killed_are_settled_by_the_engine() {
 
     // 1. Filled order read by its command, and then listed once.
     let filled = wait_order(addr2, ID_B, "filled");
+    let filled_coid = filled["client_order_id"].as_str().unwrap().to_owned();
     assert_eq!(filled["filled_quantity"], "1", "{filled}");
     assert_eq!(filled["side"], "sell", "{filled}");
     let listed_after_filled = get(addr2, &format!("{SIM_1}/orders"))["orders"].clone();
@@ -619,6 +704,7 @@ fn orders_on_their_way_when_server_is_killed_are_settled_by_the_engine() {
 
     // 2. Working order read by its command and canceled from the second server.
     let working = wait_order(addr2, ID_D, "accepted");
+    let working_coid = working["client_order_id"].as_str().unwrap().to_owned();
     assert_eq!(working["price"], "90.00", "{working}");
     let cancel_body = json!({"op":"cancel","command_id":ID_E}).to_string();
     let (status, body) = http(
@@ -679,7 +765,6 @@ fn orders_on_their_way_when_server_is_killed_are_settled_by_the_engine() {
     // 5. An order that waited past `expires_at` (3 s order_deadline per docs/engine-reconnect.md).
     {
         let _frozen = Frozen::new(engine);
-        let sent_at = Instant::now();
         let late = json!({
             "op": "submit",
             "command_id": ID_G,
@@ -697,9 +782,10 @@ fn orders_on_their_way_when_server_is_killed_are_settled_by_the_engine() {
             Some(&late),
         );
         assert_eq!(status, 202, "{body}");
+        let replied_at = Instant::now();
         std::thread::sleep(Duration::from_millis(200));
         second.kill();
-        let expired_by = sent_at + Duration::from_millis(3_500);
+        let expired_by = replied_at + Duration::from_millis(3_500);
         std::thread::sleep(expired_by.saturating_duration_since(Instant::now()));
     }
 
@@ -745,6 +831,24 @@ fn orders_on_their_way_when_server_is_killed_are_settled_by_the_engine() {
         "expired market order must not have opened a position: {positions}"
     );
 
+    // Only the three accepted/filled orders (ID_A, ID_B, ID_D) were submitted to the execution engine;
+    // the refused (ID_C), unreceived (ID_F) and expired (ID_G) commands submitted none.
+    let submitted = submitted_orders(&scratch.engine_log());
+    assert_eq!(
+        submitted.len(),
+        3,
+        "expected exactly 3 submitted orders (ID_A, ID_B, ID_D): {submitted:?}"
+    );
+    let submitted_coids: BTreeSet<&str> = submitted.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        submitted_coids.len(),
+        3,
+        "duplicate client_order_id: {submitted:?}"
+    );
+    assert!(submitted_coids.contains(open_coid.as_str()));
+    assert!(submitted_coids.contains(filled_coid.as_str()));
+    assert!(submitted_coids.contains(working_coid.as_str()));
+
     let log_lines = engine_lines(&scratch.command_log());
     let late_line = log_lines
         .iter()
@@ -758,7 +862,7 @@ fn orders_on_their_way_when_server_is_killed_are_settled_by_the_engine() {
             .all(|l| l["command_id"] != ID_F),
         "unsent command must never appear as an acting command in command log"
     );
-    assert_no_command_twice(
+    assert_exact_commands(
         &scratch.command_log(),
         &[ID_A, ID_B, ID_C, ID_D, ID_E, ID_G],
     );
@@ -767,6 +871,8 @@ fn orders_on_their_way_when_server_is_killed_are_settled_by_the_engine() {
 }
 
 /// Proof 3: a panic close sent with several positions and working orders, interrupted by SIGKILL before reply.
+/// The engine is frozen from before `panic_close` is sent until after the kill, so this exercises a panic
+/// close that had been queued to the engine socket but had not begun when the server died.
 #[test]
 fn an_interrupted_panic_close_is_finished_by_the_engine() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -838,7 +944,8 @@ fn an_interrupted_panic_close_is_finished_by_the_engine() {
     let work_alt = wait_order(addr1, ID_D, "accepted");
     let work_alt_coid = work_alt["client_order_id"].as_str().unwrap().to_owned();
 
-    // Freeze the engine, send panic_close twice in parallel (the second gets 409 once the first is in flight
+    // Freeze the engine from before sending `panic_close` until after SIGKILL, so the panic close has not
+    // begun when the server dies. Send it twice in parallel (the second gets 409 once the first is in flight
     // and written to the engine), then SIGKILL the server before the first gets any reply.
     let panic_body = json!({"op":"panic_close","command_id":ID_E}).to_string();
     let reply = {
@@ -961,7 +1068,7 @@ fn an_interrupted_panic_close_is_finished_by_the_engine() {
         );
     }
 
-    assert_no_command_twice(&scratch.command_log(), &[ID_A, ID_B, ID_C, ID_D, ID_E]);
+    assert_exact_commands(&scratch.command_log(), &[ID_A, ID_B, ID_C, ID_D, ID_E]);
     assert_eq!(second.stop(), Some(0), "{}", second.said());
     wait_until("no engine left", || scratch.engines().is_empty());
 }
@@ -1076,7 +1183,7 @@ fn a_taken_back_engine_killed_reports_lost_state_and_doubles_nothing() {
     assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
     assert_eq!(listed[0]["command_id"], ID_C, "{listed}");
 
-    assert_no_command_twice(&scratch.command_log(), &[ID_A, ID_B, ID_C]);
+    assert_exact_commands(&scratch.command_log(), &[ID_A, ID_B, ID_C]);
     assert_eq!(second.stop(), Some(0), "{}", second.said());
     wait_until("no engine left", || scratch.engines().is_empty());
 }
