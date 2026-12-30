@@ -61,7 +61,8 @@ CARGO_BUILD_JOBS=2 cargo build --release -p tickbrew
 ```
 
 To keep the server running across crashes without resending orders, run `./target/release/tickbrew guard` instead of
-`serve` directly (or replace it with systemd or a container; see [Gateway recovery](docs/gateway-recovery.md)).
+`serve` directly. systemd can take the place of the guard; in the container example the guard is the first process
+(see [Gateway recovery](docs/gateway-recovery.md)).
 
 In another terminal, as the built-in development user:
 

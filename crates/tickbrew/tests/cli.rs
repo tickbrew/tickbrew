@@ -1202,6 +1202,8 @@ fn help_ends_quietly_with_exit_0_when_stdout_is_closed() {
         vec!["clx", "--help"],
         vec!["engine-stop", "--help"],
         vec!["engine-stop", "-h"],
+        vec!["engine-config", "--help"],
+        vec!["engine-config", "-h"],
     ] {
         let out = tickbrew(None, None, &args)
             .stdout(closed_stdout())
@@ -1237,6 +1239,29 @@ fn engine_stop_is_listed_and_its_help_says_its_options_and_exit_statuses() {
     }
     assert!(help(&["--help"]).contains("engine-stop"));
     assert!(help(&["serve", "--help"]).contains("tickbrew engine-stop"));
+}
+
+#[test]
+fn engine_config_is_listed_and_its_help_says_its_options_and_exit_statuses() {
+    let help = |args: &[&str]| {
+        let out = run(&mut tickbrew(None, None, args));
+        assert_eq!(code(&out), 0, "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = help(&["engine-config", "--help"]);
+    for needle in [
+        "usage: tickbrew engine-config --config <file> --output <path>",
+        "never users, tokens, administrators or owners",
+        "0600",
+        "exit status:",
+        "0 written",
+        "1 a passing failure",
+        "2 wrong arguments or configuration",
+    ] {
+        assert!(text.contains(needle), "help lacks {needle:?}: {text}");
+    }
+    assert!(help(&["--help"]).contains("engine-config"));
 }
 
 #[test]

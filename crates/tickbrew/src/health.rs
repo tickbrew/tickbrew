@@ -118,8 +118,14 @@ pub fn lock_file(path: &Path, busy: impl FnOnce() -> String) -> anyhow::Result<s
     match locked {
         Ok(()) => Ok(file),
         Err(rustix::io::Errno::WOULDBLOCK) => bail!("{}", busy()),
-        Err(e) => Err(e).with_context(|| format!("locking {}", path.display())),
+        Err(e) => Err(lock_failed(path, e)),
     }
+}
+
+/// A lock that could not be asked for. It carries a `std::io::Error`, which [`find_io_error`] sees: it is not
+/// a lock that somebody holds.
+fn lock_failed(path: &Path, errno: rustix::io::Errno) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::from(errno)).context(format!("locking {}", path.display()))
 }
 
 /// Whether another process holds the lock of the existing file `path`. A file that is missing or cannot be
@@ -171,6 +177,8 @@ pub struct HealthLine {
     pub pid: u32,
     pub since: u64,
     pub doing: Option<String>,
+    /// Its engine goes on without it. Absent in the line: `false`.
+    pub engine_outlives: bool,
     pub raw: String,
 }
 
@@ -211,11 +219,19 @@ pub fn parse_health_line(line: &str) -> Result<HealthLine, &'static str> {
             None => return Err("\"doing\" must be a string"),
         },
     };
+    let engine_outlives = match obj.get("engine_outlives") {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(outlives) => outlives,
+            None => return Err("\"engine_outlives\" must be a boolean"),
+        },
+    };
     Ok(HealthLine {
         state,
         pid,
         since,
         doing,
+        engine_outlives,
         raw: line.to_owned(),
     })
 }
@@ -833,6 +849,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_lock_that_cannot_be_asked_for_is_an_io_error_and_not_a_server_that_runs() {
+        let error = lock_failed(Path::new("/x/serve.lock"), rustix::io::Errno::NOLCK);
+        let io = find_io_error(&error).expect("an I/O error");
+        assert_eq!(
+            io.raw_os_error(),
+            Some(rustix::io::Errno::NOLCK.raw_os_error())
+        );
+        assert!(format!("{error:#}").contains("locking /x/serve.lock"));
+    }
+
+    #[test]
+    fn parse_health_line_reads_engine_outlives_as_a_boolean_that_is_false_when_absent() {
+        let line = |extra: &str| {
+            parse_health_line(&format!(r#"{{"state":"ready","pid":1,"since":1{extra}}}"#))
+        };
+        assert!(!line("").unwrap().engine_outlives);
+        assert!(!line(r#","engine_outlives":false"#).unwrap().engine_outlives);
+        assert!(line(r#","engine_outlives":true"#).unwrap().engine_outlives);
+        for bad in ["1", r#""true""#, "null", "[true]"] {
+            assert!(
+                line(&format!(r#","engine_outlives":{bad}"#)).is_err(),
+                "accepted {bad}"
+            );
+        }
+    }
 
     #[test]
     fn parse_health_line_validates_fields_strictly() {

@@ -1,0 +1,27 @@
+# The Gateway of TickBrew, part of tickbrew.target: see that file to install, start, stop, read the log and
+# change the configuration. It starts no engine: tickbrew-engine.service runs it.
+#
+# Exit status 2 means an argument, configuration, or directory problem that needs
+# a person to fix; RestartPreventExitStatus=2 keeps systemd from retrying it.
+# systemd only watches process exit and does not detect or report a frozen server.
+
+[Unit]
+Description=TickBrew Gateway
+PartOf=tickbrew.target
+# Only the order of the two: neither is stopped or started again because of the other.
+After=tickbrew-engine.service
+# A passing failure is tried again with no end, as `tickbrew guard` does.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# No RuntimeDirectory=: systemd would remove it, shared with the engine, when this unit stops.
+ExecStart=%h/.local/bin/tickbrew serve --no-spawn-engine --engine-socket %t/tickbrew/engine.sock --runtime-dir %t/tickbrew --config %h/.config/tickbrew/gateway.json
+Restart=on-failure
+RestartPreventExitStatus=2
+# systemd counts SIGHUP as a clean end, and the contract starts again after any signal.
+RestartForceExitStatus=SIGHUP
+RestartSec=5
+KillMode=mixed
+# Stopping takes well under a second; 30 s is only a limit before systemd sends SIGKILL.
+TimeoutStopSec=30

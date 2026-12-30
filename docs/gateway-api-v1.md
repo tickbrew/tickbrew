@@ -55,7 +55,8 @@ what the engine reported.
   with `--no-spawn-engine` (which takes no other lock), and removes the socket on exit only if it is still its own.
   A `--no-spawn-engine` `serve` running beside another `serve` in the same runtime directory therefore needs its
   own `--health-socket`. The line carries `"engine_outlives": true` while the server is `ready` with an engine that
-  is `running` and would go on without it; never while `stopping`, nor with `--no-spawn-engine`.
+  is `running` and would go on without it; never while `stopping`, nor with `--no-spawn-engine`. Absent means `false`;
+  a line where it is not a boolean is not a health line.
 - A `tickbrew serve` that spawns the engine also holds an exclusive advisory lock (`flock`) on
   `<runtime-dir>/serve.lock` (and `<engine-socket>.lock`) for its whole life. A second spawning `serve` on the
   same runtime directory exits immediately with status `1` before touching the socket or spawning an engine. The
@@ -65,15 +66,30 @@ what the engine reported.
   during startup, or an engine that is there and is not the one configured), and `1` for anything else (locks
   taken, port in use, an engine that cannot be taken back or ended, engine failure). See
   `docs/gateway-recovery.md` § The contract of a server that can be watched for the full health and exit contract.
+- `tickbrew engine-config --config <file> --output <path>` writes the part of the engine of a configuration, for an
+  engine that no server starts (`docs/engine-outlives-gateway.md` § Without the guard): the bytes that `serve` writes
+  to `engine-config.json`, never users, tokens, administrators or owners. Both options are required. The file has
+  mode `0600` and is replaced as a whole; an output that is a symbolic link is replaced, not followed, and one that
+  is a directory is refused. An output that opens the same file as `--config` (through a relative path, a symbolic
+  link in either path, or a hard link) is refused with `2`, leaving the file untouched. Exit statuses: `0` written
+  (one line on stdout says where); `1` a passing failure (no space left, an I/O error); `2` wrong arguments or
+  configuration, or a directory that is missing or not writable. With `1` and `2` the reason goes to stderr, without
+  any value of the configuration, and nothing is left behind.
 - `tickbrew engine-stop [--runtime-dir <dir>] [--state-dir <dir>] [--engine-socket <path>]`, with the defaults of
   `serve`, stops in order an engine that was left without a server (`docs/engine-outlives-gateway.md` § The
   Gateway). It takes the locks of `serve` and holds them until it ends, so no server starts or takes the engine
-  back meanwhile. It creates no state directory, sends SIGTERM only and never kills. Exit statuses: `0` the engine
-  ended, or there was none (one line on stdout); `1` a server runs there or is frozen (stop that one: SIGTERM stops
-  both), another program is using the engine, what listens cannot be signaled, or it did not end within 15 s of
-  SIGTERM; `2` wrong arguments, or a directory that `serve` refuses. With `1` and `2` the reason goes to stderr.
+  back meanwhile. It creates no state directory, sends SIGTERM only and never kills. It signals only what said
+  `hello`: a frozen engine is named and left to a person. Exit statuses: `0` the engine ended, or there was none
+  (one line on stdout); `1` a server runs there or is frozen (stop that one: SIGTERM stops both), another program is
+  using the engine, what listens did not answer in 5 s or cannot be signaled, or it did not end within 15 s of
+  SIGTERM; `2` wrong arguments (an empty path is one), or a directory that `serve` refuses. With `1` and `2` the
+  reason goes to stderr.
 - `tickbrew guard [-- <serve arguments>]` keeps one `serve` running by those statuses and that health socket; nothing
-  depends on it. See `docs/gateway-recovery.md` § The guard.
+  depends on it. A server that does not answer is told at 30 s. At 60 s it is killed with SIGKILL and started again,
+  only if its last health line said `engine_outlives` and the process is proven to be the one of that line; any other
+  is told and not killed. Asked to stop, the guard exits `0`, or `1` when its server did not end with `0`, was left
+  running, or left an engine alive. As process 1 it collects the ended processes it did not start. See
+  `docs/gateway-recovery.md` § The guard.
 - The client only knows `server_url` and a token.
 
 ## Configuration

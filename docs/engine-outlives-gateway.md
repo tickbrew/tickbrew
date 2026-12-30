@@ -26,7 +26,7 @@ file meanwhile, and a start that fails for it uses up one more wait. In that tim
 - `serve` starts it in a session of its own, so no signal of the terminal, of the guard or of an orphaned group reaches it. Its log is a file already.
 - **Until it is ready its standard input is its lifeline, as today**: a Gateway that dies during the startup takes the engine with it, because one with no socket yet cannot be found. From the moment its socket is open, the end of that input is written
   in the log and changes nothing. A new option of the engine asks for this; `--exit-on-stdin-eof` alone keeps its meaning.
-- SIGTERM and SIGINT are the orderly stop, at any moment: no order, cancel or close is sent, the cache database is closed, the socket is removed if it is its own, the settings file is freed last and by the end of the process. Limit of 10 s, as today. This does not go through the socket, which a frozen Gateway may be holding.
+- SIGTERM and SIGINT are the orderly stop, at any moment: no order, cancel or close is sent, the cache database is closed, the socket is removed if it is its own, the settings file is freed last and by the end of the process. Limit of 10 s, as today. This does not go through the socket, which a frozen Gateway may be holding. Before the engine is ready it ends at once, without closing the cache database, as a kill does: it has received nothing, and starting again after a kill is already proven.
 - `hello` gains three optional fields: `outlives`, true with the new option; `started_at`, the hour of its start in nanoseconds of the Unix epoch (not of the monotonic clock); and `config_digest`, over one canonical form, made by one function that `serve` and the engine share: the configuration as the engine reads it, the
   resolved path of its settings file, and every option of the engine that changes what it does, as parsed and with its default. The path of the socket and the log are not in it. Neither is the content of a credentials file, so a credential that changed is not noticed.
 - It writes its `run_id` in its log when it starts, and `serve` writes the one it connects to.
@@ -73,7 +73,7 @@ A server that starts knows nothing of the commands that the previous one sent, a
 ## The guard
 
 - A server that does not answer is told at 30 s, as today. At 60 s of silence it is killed with SIGKILL and started again with the usual waits, **only if its last health line said `engine_outlives`**. Any other is told and not killed: one that has
-  not opened its socket, one whose engine would die with it, one that was already frozen when this guard began.
+  not opened its socket, one that froze before the guard could read a `ready` line (about half a second), one whose engine would die with it, one that was already frozen when this guard began.
 - **Which process.** Its own child, not yet collected, needs no other proof than to be the one that the last health line named: its number cannot be given to another. One that it only watches is held by a handle, taken while that server answers: same user,
   and the listener asked again after the handle is open. The kill goes through that handle and asks nothing more, because the queue of a frozen socket can be full. Without a handle a watched server is not killed.
 - One kill for each silence. The end of a watched server that it killed takes the usual waits, and not an immediate start.
