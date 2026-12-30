@@ -26,7 +26,7 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 | V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | done, Sonnet (`1a03459`, `7bff0c6`) |
 | V5a | S6 | `tickbrew engine-config` and the examples | item 5 | done, Sonnet (`32b5c87`, `7bff0c6`) |
 | V5b | S7 | proofs of the whole with the real programs | none | done, Gemini (`ecdc885`, `d96910d`) |
-| V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | done: verified (L13, L19) and seen by the maintainer on the demo account (L18, L19); not published |
+| V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | done: verified (L13, L19) and seen by the maintainer on the demo account (L18, L19); merged (L22) |
 
 ## Log
 
@@ -89,3 +89,4 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 - **L20 (2026-12-29), decisions of the maintainer, by options**: "Sí, corregirlo antes (Recomendado)": the guard asks sooner after a start, so that a server frozen in its first 5 s is replaced too (Gemini writes, Sonnet reviews, suite with Valkey). "Publicar en cadena, sin fusionar (Recomendado)": 3 or 4 stacked pull requests, each with its tests green; the merge is asked later.
 - **L21 (2026-12-29), the first seconds of the guard corrected, and the publication.** `1647c4d` (Gemini): after a start of its own the guard asks every 500 ms until the first `ready` line, so the limit of L11 and L17 is now of about half a second. Review by a Sonnet sub-agent: 0 blockers, 0 majors, 2 minors (tests with little room on a slow machine), taken in `671f00b`. Suite at `1647c4d`: 1978 passed, 0 failed, Valkey 12 of 12.
   - Published as four stacked pull requests, not merged: #93 (engine, `2e993fc`), #94 (serve, `5133d9d`), the orders of the previous server with `engine-stop` (`989dc16`, which is `1eb5808` plus the change of `namespace.rs` that `1a03459` also brings, so that the slice is green by itself), and the guard with `engine-config`, the examples and the proofs.
+- **L22 (2026-12-30), merged.** By choice of the maintainer: "Sí, los cuatro en orden (Recomendado)": #93 (`7c3240d`), #94 (`2741302`), #95 (`fc14915`) and #96 (`67f6a29`), each with its CI green, pointed at `main` before its merge, and its merge with the same tree as the reviewed commit. The published branches were deleted by GitHub; the feature is closed.
