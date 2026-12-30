@@ -21,8 +21,8 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
 | C0 | all | design: cross review by the other provider, approval of the maintainer | none | done (L4, L5, L6) |
-| C1 | S2, S3 | client core: modules, rights, settings file, record | item 2 | pending; delicate, Gemini |
-| C2a | S1, S6, S7 | client: one function for every change, queue in `logic`, socket, `client:/session` | items 2, 4 | pending; delicate, Sonnet |
+| C1 | S2, S3 | client core: modules, rights, settings file, record | item 2 | done, Gemini (`77be992`, `fcada06`) |
+| C2a | S1, S6, S7 | client: one function for every change, queue in `logic`, socket, `client:/session` | items 2, 4 | in progress; delicate, Sonnet |
 | C2b | S4 | client: `workspaces:`, `client:/window`, `client:/views` | item 2 | pending; delicate, Gemini |
 | C3 | S5 | client: panic close | items 2, 4 | pending; delicate, Sonnet |
 | C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | pending; bounded, Sonnet |
@@ -42,3 +42,6 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
   - Defects of today, seen in passing: `Action::FocusView` does not activate the tab (`state.rs:1265`), corrected in C2b; edits are accepted when `save_blocked` is true, corrected in C2a.
 - **L5 (2026-12-30), recheck of the points of L4**: 4 solved; the rest taken by simpler rules, read by the orchestrator without another review. The screen needs `r` on every module, because a chart, a notice or a result can show any of them; the document of the workspace needs only `r` on `workspace`; every `exec` has two lines in the record; the confirmation of an agent closes by itself; after an agent selects an account, the next CLX of a person asks for confirmation. Waits for the approval of the maintainer.
 - **L6 (2026-12-30), the design is approved** by options: "Sí, apruebo y empieza (Recomendado)", the confirmation of the next CLX after an agent selects an account included. Local work only: no publication and no demo run without asking.
+- **L7 (2026-12-30), C1 written, reviewed and corrected** (`77be992`, `fcada06`, Gemini). Review by a Sonnet sub-agent: 0 blockers, 1 major (a token sent inside a path was written to the record), 6 minors, all taken; the corrections were read by the orchestrator. Suite at `0cc904b`: 2001 passed, 0 failed, Valkey 12 of 12.
+  - The suite before it had 1 failure, of a test of `phase2-engine-outlives`: it took the settings lock to see who had it, and the engine, which tries once, left. `0cc904b` looks at `/proc/locks` instead. It compares the device too, which on Btrfs does not match: C2a corrects it.
+  - 4,500 lines, half of them tests, against the 400 of the planning heuristic: rights, settings and record are one contract, and each rule has its test.
