@@ -26,7 +26,7 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 | C2b | S4 | client: `workspaces:`, `client:/window`, `client:/views` | item 2 | in progress; delicate, Gemini |
 | C3 | S5 | client: panic close | items 2, 4 | pending; delicate, Sonnet |
 | C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | pending; bounded, Sonnet |
-| C5 | S8 | client: frame and tree | item 2 | pending; bounded, Gemini |
+| C5 | S8 | client: frame and tree | item 2 | pending; bounded, Sonnet (quota of Gemini, L9) |
 | C6 | all | proofs with the real programs, verifier, close with the maintainer | none | pending |
 
 ## Log
@@ -48,3 +48,7 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 - **L8 (2026-12-30), C2a written, reviewed and corrected** (`8267fbf`, `29c2020`, Sonnet high). Suite before the review: 2029 passed, 0 failed. Review by Gemini Neon: 3 blockers, 4 majors, 3 minors, all real: a refused `exec` could be recorded later as `dispatched`; the record could stay refusing; a removed agent could keep its connection, without effect; a workspace that cannot be saved stopped following its account; the queue went before the feeds and the panic close. One batch; Gemini rechecked the 3 blockers: solved, nothing new. Suite at `29c2020`: 2049 passed, 0 failed, 13 ignored, Valkey 12 of 12.
   - Hidden window, with the real programs on the simulator, 40 reads and one `select_account` in each state, all answered: visible, median 2 ms (maximum 30); behind a fullscreen window, 151 ms (168); in another workspace, 151 ms (177), and 151 ms (187) 20 s later. niri has no minimized state, so that one is not measured; nor any other desktop.
   - Without a test that fails: the race of the busy state of the record, and the reading of settings on another thread.
+- **L9 (2026-12-30), C2b written, not reviewed yet** (Gemini Neon high, 23 min; `8f85eb5` in the build worktree, not in this branch). Suite: 2061 passed, 1 failed, 13 ignored, Valkey 12 of 12, clippy and fmt clean.
+  - The failure is of an older test, `a_killed_server_comes_back_and_an_open_client_recovers_with_no_command_twice` (`crates/tickbrew/tests/guard.rs`): it reads the command log of the engine as soon as the client shows the order, but the Gateway shows it as `forwarded` before the engine reads it. Read from the code and the contract; alone it passed 6 of 6 and the failure was not reproduced. It goes in the correction batch of C2b: wait for a state that comes from the engine.
+  - Pending: review by a Claude Sonnet sub-agent, one correction batch, suite.
+  - Turns: Gemini has 8.6% of its week until 2027-01-04, so Claude writes C3, C4 and C5 and Gemini reviews them (rule 9).
