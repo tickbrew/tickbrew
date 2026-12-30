@@ -16,7 +16,7 @@ use std::{
 
 use common::*;
 use serde_json::{Value, json};
-use tickbrew_proto::{AccountInfo, EngineMessage, InstrumentInfo, encode_engine};
+use tickbrew_proto::{AccountInfo, CommandState, EngineMessage, InstrumentInfo, encode_engine};
 
 const ALICE: &str = "tok-alice";
 const BOB: &str = "tok-bob";
@@ -132,7 +132,7 @@ impl Stub {
                 let value: Value = serde_json::from_str(&line).unwrap();
                 if matches!(
                     value["type"].as_str(),
-                    Some("submit_order" | "cancel_order" | "modify_order")
+                    Some("submit_order" | "cancel_order" | "modify_order" | "query_command")
                 ) {
                     let _ = ctx.send(value);
                 }
@@ -1373,10 +1373,37 @@ fn submit_names_the_instrument_relative_to_the_account_and_records_carry_the_acc
         (status, one["order"]["command_id"].clone()),
         (200, json!(id))
     );
-    assert_eq!(
-        s.server.get(&format!("{CT2}/orders/{id}"), Some(BOB)).0,
-        404
-    );
+    // Bob asks on his own account: the gateway asks the engine, which never received it there.
+    let (status, body) = std::thread::scope(|scope| {
+        let request = scope.spawn(|| s.server.get(&format!("{CT2}/orders/{id}"), Some(BOB)));
+        let query = s
+            .stub
+            .commands
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            (
+                query["type"].clone(),
+                query["command_id"].clone(),
+                query["account"].clone()
+            ),
+            (json!("query_command"), json!(id), json!("CT-2"))
+        );
+        s.stub.send(&EngineMessage::CommandStatus {
+            command_id: id.into(),
+            account: "CT-2".into(),
+            state: CommandState::NotReceived,
+            code: None,
+            message: None,
+        });
+        request.join().unwrap()
+    });
+    assert_eq!((status, code(&body)), (404, Some("not_received")));
+    assert!(body.get("order").is_none(), "{body}");
+    let reply = body.to_string();
+    for of_the_order in ["BTC", "CT-1", CT1_NAME] {
+        assert!(!reply.contains(of_the_order), "{reply}");
+    }
     // Cancel travels with the account id of the wire as well.
     let (status, _) = s.server.post(
         &format!("{orders}/{id}"),
