@@ -856,6 +856,43 @@ fn transport_rules_socket_mode_stale_file_busy_version_and_ping() {
     assert!(matches!(first, EngineMessage::Hello { .. }), "{first:?}");
 }
 
+#[test]
+fn a_client_that_ended_does_not_leave_the_engine_busy_while_its_output_drains() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = Engine::spawn_in(tempfile::tempdir().unwrap(), &["--interval-ms", "100"]);
+    let mut first = engine.client();
+    first.expect_hello_and_first_quote();
+    // Many more answers than the socket holds, none of them read, and nothing more to send.
+    const PINGS: u64 = 20_000;
+    for nonce in 0..PINGS {
+        first.send(&GatewayMessage::Ping { nonce });
+    }
+    first
+        .reader
+        .get_ref()
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let _served = loop {
+        let mut next = engine.client();
+        match next.next(Duration::from_secs(5)).expect("an answer") {
+            EngineMessage::Hello { .. } => break next,
+            other => assert!(Instant::now() < deadline, "still {other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // The first one still gets every answer, and then the end.
+    let mut pongs = 0;
+    while let Some(message) = first.next(Duration::from_secs(10)) {
+        if matches!(message, EngineMessage::Pong { .. }) {
+            pongs += 1;
+        }
+    }
+    assert_eq!(pongs, PINGS);
+}
+
 fn exit_code_of(mut child: Child) -> Option<i32> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {

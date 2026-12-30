@@ -13,7 +13,7 @@ use anyhow::{Context, anyhow, bail};
 use tickbrew::{
     engine_supervisor::{
         DEFAULT_POLICY, EngineSupervisor, ProgramNotStarted, SpawnSpec, TakenBack,
-        engine_arguments, socket_has_listener,
+        effective_settings_file, engine_arguments, socket_has_listener,
     },
     health::{
         DEFAULT_HEALTH_SOCKET_NAME, HealthOpenError, HealthServer, default_runtime_dir,
@@ -718,7 +718,8 @@ async fn fail_engine(supervisor: Option<EngineSupervisor>) {
 /// The digest an engine started now would say: from the same arguments, and the configuration it would read.
 fn configured_digest(args: &Args, spec: &SpawnSpec, config: &Config) -> anyhow::Result<String> {
     let text = match &args.config {
-        Some(path) if *path != spec.engine_config => {
+        // The file `serve` writes, however it is named, is not read: what is in it is about to be replaced.
+        Some(path) if resolve_path(path) != resolve_path(&spec.engine_config) => {
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
         }
         _ => config.engine_config_json(),
@@ -750,11 +751,7 @@ async fn find_engine(
 ) -> Result<Option<(TakenBack, String)>, ServeError> {
     // Arguments the engine refuses are its own to report, when one is started.
     let args = Args::parse(engine_arguments(spec));
-    let settings_file = args
-        .as_ref()
-        .ok()
-        .and_then(|args| args.settings_file.clone())
-        .unwrap_or_else(|| spec.settings_file.clone());
+    let settings_file = effective_settings_file(spec);
     let socket = &spec.socket;
     let frozen = || {
         ServeError::Transient(anyhow!(
@@ -767,8 +764,12 @@ async fn find_engine(
     let deadline = Instant::now() + ENGINE_WAIT;
     let mut full_since = None;
     loop {
-        let waiting_for = match tokio::time::timeout(HELLO_WAIT, UnixStream::connect(socket)).await
-        {
+        let connected = tokio::time::timeout(HELLO_WAIT, UnixStream::connect(socket)).await;
+        // A queue that was full and takes a connection again is timed from the start the next time.
+        if !matches!(&connected, Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock) {
+            full_since = None;
+        }
+        let waiting_for = match connected {
             Err(_) => return Err(frozen()),
             Ok(Ok(stream)) => match ForeignProcess::of_listener(socket, &stream).await {
                 Ok(process) => {
@@ -778,17 +779,18 @@ async fn find_engine(
                         .map_err(|_| frozen())?;
                     match greeting {
                         Greeting::Hello(identity) => {
-                            let digest = args
-                                .as_ref()
-                                .map_err(|e| anyhow!("{e}"))
-                                .and_then(|args| configured_digest(args, spec, config))
-                                .with_context(|| {
-                                    format!(
-                                        "cannot tell whether the engine on {} is the one configured here",
-                                        socket.display()
-                                    )
-                                })
-                                .map_err(ServeError::Permanent)?;
+                            let unknown = || {
+                                format!(
+                                    "cannot tell whether the engine on {} is the one configured here",
+                                    socket.display()
+                                )
+                            };
+                            let args = args.as_ref().map_err(|e| {
+                                ServeError::Permanent(anyhow!("{e}").context(unknown()))
+                            })?;
+                            let digest = configured_digest(args, spec, config)
+                                .with_context(unknown)
+                                .map_err(classify_permanent_or_io)?;
                             let differs = differences(&identity, &digest);
                             if !differs.is_empty() {
                                 return Err(ServeError::Permanent(anyhow!(

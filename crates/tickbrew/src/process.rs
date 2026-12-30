@@ -178,6 +178,16 @@ fn delivery(sent: rustix::io::Result<()>) -> Delivery {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+impl ForeignProcess {
+    /// As held where there is no handle of a process.
+    pub(crate) fn without_handle(socket: &Path, pid: Pid) -> Self {
+        let mut process = Self::open(socket, pid, geteuid().as_raw()).expect("holding a process");
+        process.handle = None;
+        process
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::process::{Child, Command};
 
@@ -227,6 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_process_that_ended_is_never_signaled() {
+        let _forks = crate::health::FORKS.lock().await;
         let mut sleeper = Sleeper::new();
         let held = ForeignProcess::open(Path::new("/nowhere"), sleeper.pid(), me()).unwrap();
         assert_eq!(held.has_ended(), Some(false));
@@ -242,6 +253,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_handle_only_what_listens_is_terminated_and_nothing_is_killed() {
+        let _forks = crate::health::FORKS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("s");
         // The listener is this test process, not the one whose number is kept.

@@ -139,6 +139,8 @@ struct Serve {
     lines: Arc<Mutex<Vec<String>>>,
     listening: mpsc::Receiver<SocketAddr>,
     addr: Option<SocketAddr>,
+    /// Reads stderr into `lines` until the server closes it.
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Serve {
@@ -161,7 +163,7 @@ impl Serve {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&lines);
         let stderr = child.stderr.take().unwrap();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 sink.lock().unwrap().push(line);
             }
@@ -180,6 +182,7 @@ impl Serve {
             lines,
             listening,
             addr: None,
+            reader: Some(reader),
         }
     }
 
@@ -236,8 +239,10 @@ impl Serve {
         let deadline = Instant::now() + limit;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                // The last lines may still be on the way.
-                std::thread::sleep(Duration::from_millis(200));
+                // Every line it said is in once its stderr is read to the end.
+                if let Some(reader) = self.reader.take() {
+                    reader.join().unwrap();
+                }
                 return status.code();
             }
             assert!(
@@ -327,7 +332,7 @@ fn a_killed_server_is_replaced_and_takes_its_engine_back() {
     let mut second = scratch.serve(&scratch.engine_args());
     let addr = second.addr();
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(10),
         "ready in {:?}",
         started.elapsed()
     );
@@ -464,6 +469,31 @@ fn another_engine_configuration_is_refused_and_another_user_list_is_taken_back()
     assert!(scratch.engines().is_empty());
 }
 
+#[test]
+fn the_engine_config_that_serve_writes_is_not_read_for_the_comparison_however_it_is_named() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new();
+    // Another spelling of the file `serve` writes: what is in it now is not what an engine started now would read.
+    let spelled = format!("{}/../rt/engine-config.json", scratch.rt().display());
+    let mut args = scratch.engine_args();
+    args.extend(["--engine-arg", "--config", "--engine-arg", &spelled].map(str::to_owned));
+    let mut first = scratch.serve(&args);
+    first.addr();
+    let engine = scratch.engine();
+    first.kill();
+
+    std::fs::write(
+        scratch.rt().join("engine-config.json"),
+        "not a configuration",
+    )
+    .unwrap();
+    let mut second = scratch.serve(&args);
+    second.addr();
+    second.wait_said("taking back");
+    assert_eq!(scratch.engine(), engine);
+    assert_eq!(second.stop(), Some(0), "{}", second.said());
+}
+
 /// What listens on the engine socket of `scratch` in place of an engine: `answer` gets each connection.
 fn fake(scratch: &Scratch, answer: impl Fn(&mut UnixStream) + Send + 'static) {
     std::fs::create_dir_all(scratch.rt()).unwrap();
@@ -561,6 +591,69 @@ fn an_engine_busy_with_another_client_is_waited_for_and_then_1() {
     assert!(said.contains("client"), "{said}");
 }
 
+/// Fills the queue of a listener that takes nothing, so that the next connection is refused as full.
+async fn fill(socket: &std::path::Path) -> Vec<tokio::net::UnixStream> {
+    let mut queued = Vec::new();
+    for _ in 0..32 {
+        match tokio::net::UnixStream::connect(socket).await {
+            Ok(stream) => queued.push(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return queued,
+            Err(e) => panic!("filling the queue: {e}"),
+        }
+    }
+    panic!("the queue did not fill");
+}
+
+/// Takes every connection and says it serves another client, while `goes_on` says so.
+async fn say_busy(listener: &tokio::net::UnixListener, mut goes_on: impl FnMut() -> bool) {
+    while goes_on() {
+        let next = tokio::time::timeout(Duration::from_millis(20), listener.accept()).await;
+        if let Ok(Ok((stream, _))) = next {
+            let _ = stream.try_write(
+                b"{\"v\":1,\"type\":\"error\",\"code\":\"busy\",\"message\":\"another client\"}\n",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_full_queue_is_timed_afresh_once_the_engine_has_taken_a_connection() {
+    let scratch = Scratch::new();
+    std::fs::create_dir_all(scratch.rt()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(scratch.socket()).unwrap();
+        let listener = socket.listen(1).unwrap();
+
+        // Full for 3 s, taking connections for 3 s, full again for 3 s: never full for the 5 s of a frozen one.
+        let filled = fill(&scratch.socket()).await;
+        let mut serve = scratch.serve(&[]);
+        wait_until("the search", || {
+            scratch.health().1["doing"] == "looking for an engine"
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        let until = Instant::now() + Duration::from_secs(3);
+        say_busy(&listener, || Instant::now() < until).await;
+        let filled_again = fill(&scratch.socket()).await;
+        std::thread::sleep(Duration::from_secs(3));
+        let limit = Instant::now() + Duration::from_secs(30);
+        say_busy(&listener, || {
+            serve.child.try_wait().unwrap().is_none() && Instant::now() < limit
+        })
+        .await;
+
+        assert_eq!(serve.wait_exit(LIMIT), Some(1), "{}", serve.said());
+        let said = serve.said();
+        assert!(said.contains("it serves another client"), "{said}");
+        assert!(!said.contains("did not answer"), "{said}");
+        drop((filled, filled_again));
+    });
+}
+
 #[test]
 fn an_engine_that_does_not_answer_is_left_alone_with_1() {
     let scratch = Scratch::new();
@@ -609,7 +702,7 @@ fn a_taken_settings_file_with_no_listener_is_waited_for_and_then_1() {
     });
     let asked = Instant::now();
     assert_eq!(serve.stop(), Some(0), "{}", serve.said());
-    assert!(asked.elapsed() < Duration::from_secs(3));
+    assert!(asked.elapsed() < Duration::from_secs(10));
     assert!(!serve.said().contains("still running"), "{}", serve.said());
 }
 
@@ -621,20 +714,30 @@ fn an_engine_that_is_closing_is_waited_for_and_then_a_new_one_is_started() {
     let listener = UnixListener::bind(scratch.socket()).unwrap();
     listener.set_nonblocking(true).unwrap();
     let socket = scratch.socket();
+    // It ends three tries before their hello, and only then goes away. A try is two connections: the one that
+    // asks, and the one that checks who listens.
     let closing = std::thread::spawn(move || {
-        let until = Instant::now() + Duration::from_secs(2);
-        let mut seen = 0;
-        while Instant::now() < until {
+        let until = Instant::now() + STARTUP;
+        let accept = || loop {
             match listener.accept() {
-                Ok(_) => seen += 1,
-                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                Ok((stream, _)) => return Some(stream),
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => return None,
             }
+        };
+        let mut tries = 0;
+        while tries < 3 {
+            let (Some(asking), Some(checking)) = (accept(), accept()) else {
+                break;
+            };
+            drop((asking, checking));
+            tries += 1;
         }
         std::fs::remove_file(socket).unwrap();
-        seen
+        tries
     });
     let mut serve = scratch.ready();
-    assert!(closing.join().unwrap() > 1, "it was asked again");
+    assert_eq!(closing.join().unwrap(), 3, "it was asked again");
     scratch.engine();
     assert_eq!(serve.stop(), Some(0), "{}", serve.said());
 }

@@ -117,7 +117,8 @@ what the engine reported.
   a failed restart). The first exit restarts after 1 s, the second after 5 s,
   the third after 30 s and every later one after 60 s, with no limit (exits older than 10 minutes do not count);
   exit status 2 (a configuration error) stops automatic restarts at once. While another process listens on the
-  engine socket, or when the child cannot be created, nothing is started: the state is `stopped` with its `cause`
+  engine socket, while the lock of the settings file is held (an engine that is still closing, or another one), or when
+  the child cannot be created, nothing is started: the state is `stopped` with its `cause`
   and `next_start_at`, and it is tried again every 60 s. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
   by the supervisor; if a restarted engine has not opened its socket after 30 s, its state stays `starting`
   with `cause` `"the engine has not opened its socket after 30 s"` and one line is printed to stderr. With a
@@ -827,8 +828,8 @@ Supervised engine process status and manual start.
   updated `engine:/` snapshot (`state: "starting"`). Requires an installation administrator (`administrators` in
   § Configuration), checked centrally before the body is read: any other user (including an account owner holding
   `execute`) gets `403` `forbidden` regardless of the body. When the engine is `running`, `starting` or `external`,
-  or another engine listens on the socket, answers `409` `conflict` with a named reason (carrying no path) and does
-  nothing. Grants on `engine:/` cannot be created by anybody (`400` `grant_not_supported` for an administrator,
+  or another engine listens on the socket or holds the settings file, answers `409` `conflict` with a named reason
+  (carrying no path) and does nothing. Grants on `engine:/` cannot be created by anybody (`400` `grant_not_supported` for an administrator,
   `403` for anyone else); any other `op` or extra field is `400` `invalid`. Subpaths under `engine:/` are `404`
   `not_found`.
 

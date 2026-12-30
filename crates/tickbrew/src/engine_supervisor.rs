@@ -18,6 +18,7 @@ use std::{
 
 use anyhow::Context;
 use rustix::process::{Pid, Signal, kill_process};
+use tickbrew_engine::args::Args;
 use tickbrew_gateway::engine_process::{
     EngineExit, EngineProcess, EngineProcessState, EngineProcessSupervisor, StartRefused,
     StartRequest,
@@ -80,6 +81,7 @@ const FOREIGN_LISTENER_CAUSE: &str = "another engine is listening on the engine 
 
 /// Path-free cause published when spawning the engine child fails.
 const SPAWN_FAILED_CAUSE: &str = "failed to start engine";
+const SETTINGS_IN_USE_CAUSE: &str = "the settings file of the engine is in use by another process";
 
 /// One recorded engine exit carrying both its wall-clock timestamp (for readers) and monotonic
 /// timestamp (for window accounting, unaffected by wall-clock adjustments).
@@ -322,9 +324,10 @@ impl Drop for EngineChild {
             }
             std::thread::sleep(END_POLL);
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let _ = self.signal(Signal::KILL);
+        let deadline = Instant::now() + KILL_LIMIT;
+        while Instant::now() < deadline && matches!(self.try_wait(), Ok(None)) {
+            std::thread::sleep(END_POLL);
         }
     }
 }
@@ -338,17 +341,30 @@ pub struct TakenBack {
 }
 
 impl TakenBack {
+    /// Whether it has ended, for who looks after it: its handle says so or, without one, nobody listens and
+    /// nobody holds the settings file, or another process listens there.
     async fn has_ended(&self, socket: &Path) -> bool {
         if let Some(ended) = self.process.has_ended() {
             return ended;
         }
-        // Without a handle: when nobody listens and nobody holds the settings file, or another process
-        // listens there.
         match probe_socket(socket).await {
-            SocketProbe::NoListener => !is_locked(&lock_path_for(&self.settings_file)),
+            SocketProbe::NoListener => !self.holds_settings(),
             SocketProbe::Connected(Some(pid)) => !peer_pid_matches(Some(pid), self.process.pid()),
             _ => false,
         }
+    }
+
+    /// Whether it has ended, for who stops it and has to say so: without a handle another listener proves
+    /// nothing while the settings file is held.
+    async fn has_surely_ended(&self, socket: &Path) -> bool {
+        match self.process.has_ended() {
+            Some(ended) => ended,
+            None => !self.holds_settings() && self.has_ended(socket).await,
+        }
+    }
+
+    fn holds_settings(&self) -> bool {
+        is_locked(&lock_path_for(&self.settings_file))
     }
 }
 
@@ -374,10 +390,18 @@ impl Engine {
         }
     }
 
+    /// Whether the engine that is being stopped is gone.
+    async fn gone(&mut self, socket: &Path) -> bool {
+        match self {
+            Self::Child(_) => self.ended(socket).await.is_some(),
+            Self::TakenBack(engine) => engine.has_surely_ended(socket).await,
+        }
+    }
+
     async fn ends_within(&mut self, socket: &Path, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         loop {
-            if self.ended(socket).await.is_some() {
+            if self.gone(socket).await {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -388,16 +412,41 @@ impl Engine {
     }
 
     /// Stops it in order, with SIGTERM, and kills it when it does not end in time and can be told apart.
-    /// Returns the number of the process that is left, if one is.
+    /// Returns the number of the process that is left, if one is; it is then left alone for good.
     async fn stop(&mut self, socket: &Path) -> Option<u32> {
+        let left = self.try_stop(socket).await;
+        if left.is_some() {
+            self.release();
+        }
+        left
+    }
+
+    async fn try_stop(&mut self, socket: &Path) -> Option<u32> {
         let pid = self.id();
-        if self.ended(socket).await.is_some() {
+        if self.gone(socket).await {
             return None;
         }
-        match self {
+        let asked = match self {
             Self::Child(child) => child.signal(Signal::TERM),
             Self::TakenBack(engine) => engine.process.terminate().await,
         };
+        match (asked, &*self) {
+            (Delivery::Ended, _) => return None,
+            // Not signaled and nothing to tell its end by: waiting would be for nothing.
+            (Delivery::NotProven, Self::TakenBack(engine))
+                if engine.process.has_ended().is_none() =>
+            {
+                if self.gone(socket).await {
+                    return None;
+                }
+                eprintln!(
+                    "tickbrew: the engine (process {pid}) is not signaled: nothing proves which process \
+                     has that number now"
+                );
+                return Some(pid);
+            }
+            _ => {}
+        }
         if self.ends_within(socket, STOP_LIMIT).await {
             return None;
         }
@@ -406,20 +455,27 @@ impl Engine {
             Self::Child(child) => child.signal(Signal::KILL),
             Self::TakenBack(engine) => engine.process.kill(),
         };
-        if killed == Delivery::NotProven {
-            eprintln!(
-                "tickbrew: the engine (process {pid}) did not stop within {limit} s and is not killed: \
-                 nothing proves which process has that number now"
-            );
-            return Some(pid);
+        match killed {
+            Delivery::Ended => return None,
+            Delivery::NotProven => {
+                eprintln!(
+                    "tickbrew: the engine (process {pid}) did not stop within {limit} s and is not killed: \
+                     nothing proves which process has that number now"
+                );
+                return Some(pid);
+            }
+            Delivery::Sent => {
+                eprintln!(
+                    "tickbrew: the engine (process {pid}) did not stop within {limit} s; killing it"
+                );
+            }
         }
-        eprintln!("tickbrew: the engine (process {pid}) did not stop within {limit} s; killing it");
         (!self.ends_within(socket, KILL_LIMIT).await).then_some(pid)
     }
 
-    /// Leaves it running.
-    fn release(self) {
-        if let Self::Child(mut child) = self {
+    /// Leaves it running: nothing more is done to it, also when this value is dropped.
+    fn release(&mut self) {
+        if let Self::Child(child) = self {
             child.child = None;
         }
     }
@@ -543,8 +599,17 @@ struct Blocked {
     line: String,
 }
 
-/// Starts an engine unless somebody listens on its socket, so there is never a second one. Also returns
-/// the socket file seen before the start.
+/// The settings file the engine holds locked for as long as it lives: the one its arguments name, which the
+/// extra ones may change.
+pub fn effective_settings_file(spec: &SpawnSpec) -> PathBuf {
+    Args::parse(engine_arguments(spec))
+        .ok()
+        .and_then(|args| args.settings_file)
+        .unwrap_or_else(|| spec.settings_file.clone())
+}
+
+/// Starts an engine unless somebody listens on its socket or holds its settings file, so there is never a
+/// second one. Also returns the socket file seen before the start.
 async fn check_and_spawn(
     spec: &SpawnSpec,
     state_tx: &watch::Sender<EngineProcess>,
@@ -555,6 +620,17 @@ async fn check_and_spawn(
         return Err(Blocked {
             cause: FOREIGN_LISTENER_CAUSE,
             line: format!("another engine is listening on {}", spec.socket.display()),
+        });
+    }
+    // An engine that is still closing, or another one: it would fail, and take the log of the last one with it.
+    let settings_file = effective_settings_file(spec);
+    if is_locked(&lock_path_for(&settings_file)) {
+        return Err(Blocked {
+            cause: SETTINGS_IN_USE_CAUSE,
+            line: format!(
+                "the settings file {} is in use by another process",
+                settings_file.display()
+            ),
         });
     }
     let pre_spawn_identity = identity_async(&spec.socket).await;
@@ -925,7 +1001,7 @@ async fn shutdown_cleanup(
 ) -> Option<u32> {
     let current_id = identity_async(&spec.socket).await;
     match engine {
-        Some(engine)
+        Some(mut engine)
             if ending == Ending::Leave
                 || (ending == Ending::FailedStart && matches!(engine, Engine::TakenBack(_))) =>
         {
@@ -1648,6 +1724,7 @@ mod tests {
 
     #[test]
     fn failed_spawn_after_rotation_preserves_exit_cause_across_retries() {
+        let _forks = crate::health::FORKS.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("engine.log");
         let prev = previous_log_path(&log);
@@ -1696,5 +1773,56 @@ mod tests {
             &SocketProbe::Connected(Some(1234)),
             1234
         ));
+    }
+
+    // Neither test starts a process: between its fork and its exec a child holds every lock of this one, and
+    // other tests here are measuring locks.
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn without_a_handle_another_listener_does_not_end_a_stop_while_the_settings_are_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        // This test listens there, not the process whose number is held: that of init, which is never signaled
+        // without proof, nor could be.
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let settings_file = dir.path().join("settings.json");
+        let lock = std::fs::File::create(lock_path_for(&settings_file)).unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let mut engine = Engine::TakenBack(TakenBack {
+            process: ForeignProcess::without_handle(&socket, Pid::INIT),
+            settings_file,
+        });
+
+        assert!(
+            engine.ended(&socket).await.is_some(),
+            "for the watch, another process listening is its end"
+        );
+        let asked = Instant::now();
+        assert_eq!(engine.stop(&socket).await, Some(1), "not proven");
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "nothing to wait for"
+        );
+
+        // Unlocked, not only closed: a child of another test may still share the file for a moment.
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
+        assert_eq!(engine.stop(&socket).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_child_that_already_ended_is_not_waited_for_nor_left_behind_when_it_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        // As it is once its status has been collected.
+        let mut engine = Engine::Child(EngineChild {
+            child: None,
+            _stdin: None,
+            id: 1,
+            ready: Arc::new(AtomicBool::new(false)),
+        });
+
+        let asked = Instant::now();
+        assert_eq!(engine.stop(&dir.path().join("engine.sock")).await, None);
+        assert!(asked.elapsed() < Duration::from_secs(5));
     }
 }

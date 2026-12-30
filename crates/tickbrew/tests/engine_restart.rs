@@ -1642,6 +1642,53 @@ async fn foreign_listener_is_tried_again_until_it_goes_away() {
 }
 
 #[tokio::test]
+async fn a_held_settings_file_is_waited_for_and_no_second_engine_is_started() {
+    use tickbrew_gateway::engine_process::EngineProcessState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, control) = supervisor_over_counted_engine(dir.path(), QUICK_RETRY).await;
+    let mut watch = control.watch.clone();
+    let pid1 = watch.borrow().pid.unwrap();
+
+    // Another holder takes the settings file as the engine ends, as one that still closes would. The wait for the
+    // lock blocks the only thread of this runtime, so the supervisor cannot start anything before it is held.
+    let lock = std::fs::File::open(dir.path().join("account-settings.json.lock")).unwrap();
+    send_signal(pid1, "-KILL");
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let mut last = None;
+    for attempt in 0..3 {
+        let stopped = wait_process(&mut watch, "a stop with the next try", |p| {
+            p.state == EngineProcessState::Stopped && p.next_start_at != last
+        })
+        .await;
+        assert_eq!(
+            stopped.cause.as_deref(),
+            Some("the settings file of the engine is in use by another process"),
+            "attempt {attempt}"
+        );
+        assert!(stopped.next_start_at.is_some(), "{stopped:?}");
+        assert_eq!(starts_in(dir.path()), 1, "no second engine is started");
+        assert!(
+            !dir.path().join("engine.log.1").exists(),
+            "nor its log moved"
+        );
+        last = stopped.next_start_at;
+    }
+    assert!(control.handle.start().await.is_err());
+    assert_eq!(starts_in(dir.path()), 1);
+
+    drop(lock);
+    let running = wait_process(&mut watch, "the engine to run", |p| {
+        p.state == EngineProcessState::Running
+    })
+    .await;
+    assert_eq!(starts_in(dir.path()), 2);
+    assert_eq!(running.cause, None);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
 async fn engine_that_cannot_be_created_is_tried_again() {
     use tickbrew_gateway::engine_process::EngineProcessState;
 

@@ -125,7 +125,7 @@ pub fn lock_file(path: &Path, busy: impl FnOnce() -> String) -> anyhow::Result<s
 /// Whether another process holds the lock of the existing file `path`. A file that is missing or cannot be
 /// opened is not held: whoever needs it next reports why.
 pub fn is_locked(path: &Path) -> bool {
-    let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
     loop {
@@ -812,8 +812,26 @@ pub fn main(args: Vec<OsString>) -> i32 {
     }
 }
 
+/// Held by the tests of this library that start a process and by those that take a lock back: between its fork
+/// and its exec a child still holds every lock of its parent.
+#[cfg(test)]
+pub(crate) static FORKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lock_file_that_can_only_be_read_is_still_seen_as_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json.lock");
+        let held = super::lock_file(&path, || "busy".to_owned()).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o400))
+            .unwrap();
+        assert!(super::is_locked(&path));
+        // Unlocked, not only closed: a child of another test may still share the file for a moment.
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::Unlock).unwrap();
+        assert!(!super::is_locked(&path));
+    }
+
     use super::*;
 
     #[test]
@@ -858,6 +876,7 @@ mod tests {
     #[tokio::test]
     async fn health_server_transitions_preserves_since_within_state_and_cleans_up_only_own_socket()
     {
+        let _forks = super::FORKS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let rt = dir.path().join("rt");
         std::fs::create_dir(&rt).unwrap();
