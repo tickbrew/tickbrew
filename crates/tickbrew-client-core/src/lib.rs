@@ -9,6 +9,7 @@ mod account;
 mod bars;
 mod client;
 mod clx;
+pub mod control;
 mod engine;
 mod error;
 mod follow;

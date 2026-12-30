@@ -263,28 +263,7 @@ impl WorkspaceFile {
             Err(err) => return Err(WorkspaceFileError::Io(err)),
         }
 
-        let tmp = temp_path(&self.path);
-        let write_result = (|| -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            // Close the temporary file handle before renaming (required on Windows).
-            drop(file);
-            std::fs::rename(&tmp, &self.path)?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(WorkspaceFileError::Io(err));
-        }
+        atomic_replace_0600(&self.path, &bytes).map_err(WorkspaceFileError::Io)?;
 
         sync_dir(parent);
         self.known_revision = Some(workspace.revision);
@@ -340,20 +319,56 @@ fn parse_document(bytes: &[u8]) -> Result<Workspace, String> {
     Ok(doc)
 }
 
-fn parent_dir(path: &Path) -> &Path {
+pub(crate) fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-fn temp_path(path: &Path) -> PathBuf {
+pub(crate) fn temp_path(path: &Path) -> PathBuf {
     append_suffix(path, &format!(".{}.tmp", Uuid::new_v4()))
+}
+
+pub(crate) fn lock_file_exclusive(file: &File) -> io::Result<()> {
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub(crate) fn atomic_replace_0600(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = temp_path(target);
+    let write_result = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        // Close the temporary file handle before renaming (required on Windows).
+        drop(file);
+        std::fs::rename(&tmp, target)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn acquire_lock(path: &Path) -> io::Result<File> {
@@ -366,13 +381,8 @@ fn acquire_lock(path: &Path) -> io::Result<File> {
         opts.mode(0o600);
     }
     let file = opts.open(&lock_path)?;
-    loop {
-        match file.lock() {
-            Ok(()) => return Ok(file),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
+    lock_file_exclusive(&file)?;
+    Ok(file)
 }
 
 fn move_aside(path: &Path) -> io::Result<PathBuf> {
@@ -417,13 +427,18 @@ fn try_move_without_overwrite(src: &Path, dst: &Path) -> io::Result<bool> {
     }
 }
 
-fn sync_dir(dir: &Path) {
+pub(crate) fn sync_dir_result(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let _ = File::open(dir).and_then(|d| d.sync_all());
+        File::open(dir)?.sync_all()
     }
     #[cfg(not(unix))]
     {
         let _ = dir;
+        Ok(())
     }
+}
+
+fn sync_dir(dir: &Path) {
+    let _ = sync_dir_result(dir);
 }
