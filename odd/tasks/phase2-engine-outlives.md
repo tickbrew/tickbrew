@@ -26,7 +26,7 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 | V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | done, Sonnet (`1a03459`, `7bff0c6`) |
 | V5a | S6 | `tickbrew engine-config` and the examples | item 5 | done, Sonnet (`32b5c87`, `7bff0c6`) |
 | V5b | S7 | proofs of the whole with the real programs | none | done, Gemini (`ecdc885`, `d96910d`) |
-| V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | pending |
+| V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | reviews and verifiers done (L13); the session is ready and waits for the maintainer |
 
 ## Log
 
@@ -71,3 +71,5 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
   - Gemini Helium over S1-S8: S1 to S6 and S8 PASS. S7 NOT VERIFIED, for lack of evidence and not for a failure: the output of the two examples run by the orchestrator was not kept, and the run on the demo account waits for the permission of the maintainer.
   - Sonnet sub-agent over S2 and S8, high risk and written by Gemini: both PASS, 0 blockers, 0 majors, 3 minors. The first: a signal before the engine is ready does not close the cache database; the contract said "at any moment" and says now what the code does.
   - Known limits, not corrected: a command sent again with the id that is being read at that instant can take the refusal of that reading, so a cancel can read `refused` when the one of the previous server was applied (the state of the order itself stays the one of the engine); and a `done` without any order would read as `not_found`, which no real engine was seen to answer.
+- **L14 (2026-12-29), the session of the maintainer is ready.** `/var/tmp/tickbrew-client/session-v6/GUIA.md`, release programs built at `fe394b4`, simulator only. The orchestrator tried every step but the ones seen in the window of the client: the server killed (back in 1 s, same engine); a held stop released 3 s after the server froze and closed the position once, with the server
+  killed at 60 s and replaced; a freeze of 40 s told and not killed; the engine alone, refused to another configuration with status 2 and taken back by the right one; `engine-stop`, twice; and the ordinary stop of both in 0.16 s.
