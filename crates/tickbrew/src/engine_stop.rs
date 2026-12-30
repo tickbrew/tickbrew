@@ -28,8 +28,8 @@ const USAGE: &str =
     "usage: tickbrew engine-stop [--runtime-dir <dir>] [--state-dir <dir>] [--engine-socket <path>]
 
 Stop in order the engine that was left without a server, with SIGTERM: no order is canceled and no position
-closed. It never kills. A server that runs, or is frozen, keeps its engine: stop that server instead (SIGTERM
-to it stops both).
+closed. It signals only what answers as an engine does, and never kills: a frozen engine is named and left to
+you. A server that runs, or is frozen, keeps its engine: stop that server instead (SIGTERM to it stops both).
 
   --runtime-dir <dir>     the runtime directory of that server (default $XDG_RUNTIME_DIR/tickbrew, as serve)
   --state-dir <dir>       its persistent engine state (default $XDG_STATE_HOME/tickbrew or
@@ -38,8 +38,8 @@ to it stops both).
 
 exit status:
   0 the engine ended, or there was none
-  1 a server is there, another program uses the engine, what listens cannot be signaled, or it did not end
-    in time
+  1 a server is there, another program uses the engine, what listens does not answer or cannot be signaled,
+    or it did not end in time
   2 wrong arguments, or a directory that serve refuses";
 
 #[derive(Debug, Default)]
@@ -68,7 +68,10 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             "--engine-socket" => &mut out.engine_socket,
             _ => return Err(format!("unknown argument {:?}", arg.to_string_lossy())),
         };
-        let value = inline.or_else(|| it.next());
+        // An empty path names nothing: it is not taken for a relative one.
+        let value = inline
+            .or_else(|| it.next())
+            .filter(|value| !value.is_empty());
         *option = Some(value.ok_or_else(|| format!("{name} needs a value"))?.into());
     }
     Ok(Parsed::Run(out))
@@ -182,26 +185,25 @@ async fn find_and_stop(socket: &Path, settings_file: PathBuf) -> Result<String, 
                     ));
                 }
             },
+            // What does not say `hello` is never signaled: a held settings file does not prove that the
+            // listener is its engine, nor that no server with `--no-spawn-engine` is its client.
             Found::Silent(who) => {
-                // A frozen engine is signaled only with the proof that an engine lives there, and by the
-                // handle of its process.
-                let why = match who {
-                    None => "no connection says which process it is".to_owned(),
-                    Some(_) if !taken() => format!(
-                        "the settings file {} is free, so nothing proves that an engine lives there",
-                        settings_file.display()
-                    ),
-                    Some((process, _)) if process.has_ended().is_none() => {
-                        "there is no handle of its process".to_owned()
-                    }
-                    Some((process, stream)) => {
-                        return stop(process, stream, socket, settings_file).await;
-                    }
-                };
-                return failed(format!(
-                    "what listens on {at} did not answer in {} s and is not signaled: {why}",
+                let silent = format!(
+                    "did not answer in {} s and is not signaled",
                     HELLO_WAIT.as_secs()
-                ));
+                );
+                return failed(match who {
+                    Some((process, _)) => {
+                        let pid = process.pid();
+                        format!(
+                            "what listens on {at} (process {pid}) {silent}; if you know that it is the \
+                             engine, you can end it by its number"
+                        )
+                    }
+                    None => format!(
+                        "what listens on {at} {silent}: no connection says which process it is"
+                    ),
+                });
             }
             Found::Unheld(HoldError::NotOurs) => {
                 return failed(format!(
@@ -231,22 +233,35 @@ async fn find_and_stop(socket: &Path, settings_file: PathBuf) -> Result<String, 
     }
 }
 
-/// Sends the engine SIGTERM and waits for its end. `asked`, the connection that asked, is closed only after
-/// the signal, so that no other client can become its own in between.
+/// Sends the engine SIGTERM and waits for its end. `asked`, the connection that asked, stays open until then,
+/// so that no other client can become its own meanwhile.
 async fn stop(
     process: ForeignProcess,
     asked: UnixStream,
     socket: &Path,
     settings_file: PathBuf,
 ) -> Result<String, ServeError> {
-    let pid = process.pid();
     let engine = TakenBack {
         process,
         settings_file,
     };
     let sent = engine.process.terminate().await;
+    let ended = wait_for_end(&engine, sent, socket).await;
     drop(asked);
-    if sent == Delivery::NotProven {
+    ended
+}
+
+/// Waits for the end of an engine that was to be signaled, as `sent` says it was. The line of one that ended.
+async fn wait_for_end(
+    engine: &TakenBack,
+    sent: Delivery,
+    socket: &Path,
+) -> Result<String, ServeError> {
+    let pid = engine.process.pid();
+    let not_signaled = sent == Delivery::NotProven;
+    // Without a handle nothing proves which process has that number once it no longer listens: an engine
+    // that closed its socket after its `hello` is closing, and is waited for as such.
+    if not_signaled && socket_has_listener(socket).await {
         return Err(ServeError::Transient(anyhow!(
             "the engine (process {pid}) is not signaled: nothing proves which process has that number now"
         )));
@@ -271,11 +286,117 @@ async fn stop(
             return Ok(format!("the engine (process {pid}) has ended"));
         };
         if Instant::now() >= deadline {
+            let limit = STOP_LIMIT.as_secs();
+            let since = if not_signaled {
+                format!("after {limit} s; it was not signaled")
+            } else {
+                format!("{limit} s after SIGTERM")
+            };
             return Err(ServeError::Transient(anyhow!(
-                "{left} {} s after SIGTERM; nothing is killed",
-                STOP_LIMIT.as_secs()
+                "{left} {since}; nothing is killed"
             )));
         }
         tokio::time::sleep(SEARCH_PAUSE).await;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{
+        os::unix::net::UnixListener,
+        process::{Child, Command},
+        time::Duration,
+    };
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// Set for the process of [`a_listener_process`]: where it listens.
+    const LISTEN_ON: &str = "TICKBREW_TEST_LISTEN_ON";
+
+    /// Not a test by itself: with [`LISTEN_ON`] set it is a process that listens there until it is killed.
+    #[test]
+    fn a_listener_process() {
+        let Some(path) = std::env::var_os(LISTEN_ON) else {
+            return;
+        };
+        let _listener = UnixListener::bind(path).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    struct Listener(Child);
+
+    impl Listener {
+        fn end(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    /// Where there is no handle of a process, `terminate` proves nothing about one that no longer listens. A
+    /// unit test of this program cannot hold a process without a handle, so it is given what `terminate`
+    /// answers then.
+    #[tokio::test]
+    async fn an_engine_that_cannot_be_proven_and_closed_its_socket_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let mut listener = Listener(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "engine_stop::tests::a_listener_process"])
+                .env(LISTEN_ON, &socket)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let stream = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(stream) = UnixStream::connect(&socket).await {
+                    return stream;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the listener");
+        let process = ForeignProcess::of_listener(&socket, &stream).await.unwrap();
+        let settings_file = dir.path().join("account-settings.json");
+        let held = std::fs::File::create(lock_path_for(&settings_file)).unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let engine = TakenBack {
+            process,
+            settings_file,
+        };
+
+        // Somebody still listens: told at once.
+        let refused = wait_for_end(&engine, Delivery::NotProven, &socket);
+        let refused = timeout(Duration::from_secs(5), refused)
+            .await
+            .expect("at once")
+            .unwrap_err();
+        assert_eq!(refused.code(), 1);
+        let line = refused.error().to_string();
+        assert!(line.contains("not signaled"), "{line}");
+
+        // It closed its socket: it is closing.
+        std::fs::remove_file(&socket).unwrap();
+        let waiting = wait_for_end(&engine, Delivery::NotProven, &socket);
+        tokio::pin!(waiting);
+        let pause = Duration::from_millis(500);
+        assert!(timeout(pause, &mut waiting).await.is_err(), "still running");
+        listener.end();
+        assert!(timeout(pause, &mut waiting).await.is_err(), "settings held");
+        drop(held);
+        let line = timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("it has ended")
+            .unwrap_or_else(|e| panic!("{:#}", e.error()));
+        assert!(line.contains("has ended"), "{line}");
     }
 }

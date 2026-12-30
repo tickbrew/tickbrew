@@ -118,8 +118,14 @@ pub fn lock_file(path: &Path, busy: impl FnOnce() -> String) -> anyhow::Result<s
     match locked {
         Ok(()) => Ok(file),
         Err(rustix::io::Errno::WOULDBLOCK) => bail!("{}", busy()),
-        Err(e) => Err(e).with_context(|| format!("locking {}", path.display())),
+        Err(e) => Err(lock_failed(path, e)),
     }
+}
+
+/// A lock that could not be asked for. It carries a `std::io::Error`, which [`find_io_error`] sees: it is not
+/// a lock that somebody holds.
+fn lock_failed(path: &Path, errno: rustix::io::Errno) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::from(errno)).context(format!("locking {}", path.display()))
 }
 
 /// Whether another process holds the lock of the existing file `path`. A file that is missing or cannot be
@@ -833,6 +839,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_lock_that_cannot_be_asked_for_is_an_io_error_and_not_a_server_that_runs() {
+        let error = lock_failed(Path::new("/x/serve.lock"), rustix::io::Errno::NOLCK);
+        let io = find_io_error(&error).expect("an I/O error");
+        assert_eq!(
+            io.raw_os_error(),
+            Some(rustix::io::Errno::NOLCK.raw_os_error())
+        );
+        assert!(format!("{error:#}").contains("locking /x/serve.lock"));
+    }
 
     #[test]
     fn parse_health_line_validates_fields_strictly() {
