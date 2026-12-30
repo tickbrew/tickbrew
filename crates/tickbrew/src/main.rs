@@ -1,9 +1,11 @@
 //! `tickbrew`: one binary, several subcommands. `serve` runs the Gateway and supervises the engine child,
 //! `guard` keeps a `serve` running, `engine` is the NautilusTrader engine itself, `engine-config` writes the
 //! configuration of one that no server starts, `engine-stop` ends one that has no Gateway; `read`, `watch`,
-//! `exec`, `clx`, `engine-status` and `engine-start` are the CLI client.
+//! `exec`, `clx`, `engine-status` and `engine-start` are the CLI client; `control` is the permissions and use of a
+//! running `tickbrew-client`.
 
 mod client;
+mod control;
 mod engine_config;
 mod engine_stop;
 mod guard;
@@ -26,6 +28,7 @@ commands:
   watch          stream a namespace path, one JSON line per message
   exec           send a JSON operation to a namespace path
   clx            cancel working orders, then close positions
+  control        permissions of agents on a running client, and use of it as an agent
 
 Client commands talk to a Gateway over plain http (--server or $TICKBREW_SERVER, default
 http://127.0.0.1:7600) with a token from $TICKBREW_TOKEN or --token-file. Run `tickbrew <command> --help`.";
@@ -47,6 +50,7 @@ fn main() {
         Some(name @ ("read" | "watch" | "exec" | "clx" | "engine-status" | "engine-start")) => {
             client::main(name, rest)
         }
+        Some("control") => control::main(rest),
         Some("-h" | "--help" | "help") => {
             // A closed stdout (`| head -0`) ends quietly; `println!` would panic.
             let _ = writeln!(std::io::stdout(), "{USAGE}");

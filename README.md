@@ -76,6 +76,23 @@ account=adapter:/sim/TickBrew/sim/SIM-001
 ./target/release/tickbrew watch "$account/orders"
 ```
 
+### Agents on a running client
+
+A client started with `tickbrew-client --control` can be read and driven by an agent, with the `r`, `w` and `x` rights
+you give it module by module (Linux and other Unix systems; [contract](docs/client-control.md)). Nothing is granted by
+default.
+
+```sh
+export TICKBREW_AGENT_TOKEN=$(./target/release/tickbrew control agent add helper)   # the token is shown only once
+./target/release/tickbrew control grant helper session r--
+./target/release/tickbrew control read client:/session
+./target/release/tickbrew control watch client:/session
+./target/release/tickbrew control revoke helper
+```
+
+`tickbrew control exec PATH JSON` sends an operation, `agent list` shows who has which rights, and `--help` on each
+command says the rest. `x` on `clx`, which confirms the panic close, also needs the client to run with `--control-clx`.
+
 Design contracts live in [`docs/`](docs/): the [Gateway API](docs/gateway-api-v1.md), the
 [namespace](docs/namespace-v2.md) and the [engine protocol](docs/protocol-v1.md). The state of every capability is in
 [`docs/progress/features.csv`](docs/progress/features.csv).
