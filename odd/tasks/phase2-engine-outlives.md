@@ -26,7 +26,7 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 | V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | done, Sonnet (`1a03459`, `7bff0c6`) |
 | V5a | S6 | `tickbrew engine-config` and the examples | item 5 | done, Sonnet (`32b5c87`, `7bff0c6`) |
 | V5b | S7 | proofs of the whole with the real programs | none | done, Gemini (`ecdc885`, `d96910d`) |
-| V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | reviews and verifiers done (L13); the session is ready and waits for the maintainer |
+| V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | done: verified (L13, L19) and seen by the maintainer on the demo account (L18, L19); not published |
 
 ## Log
 
@@ -79,8 +79,10 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 - **L17 (2026-12-29), the demo run is written and rehearsed** (`gwdemo/run2.py` of the phase 2 scratch directory, with a pause before each step). In the simulator: PASS in 113 s, the order on its way read by its command from the new server included. The first rehearsal hit the limit of L11: the server was frozen 1 s after it was ready, was told and not killed, and held its port until it was killed by hand. The limit is real for a server that hangs right after it starts: a candidate for a small correction, the guard asking sooner after a start.
 - **L18 (2026-12-29), the run on the demo account, watched by the maintainer** (49906084, BTCUSD 0.01, 192 s, `gwdemo/demo2.txt`). A second server on the same account, never touched, was the witness.
   - Server killed: back and current in 1.2 s with the same engine (10.6 s in the run of `phase2-gateway-recovery.md` L8, when the engine ended with it).
-  - Server frozen with a buy stop held by the engine: the venue had the position 5.0 s after the freeze, with no server answering; told at 30 s, killed at 60 s, replaced and current at 67.3 s; the stop filled once.
+  - Server frozen with a buy stop held by the engine: the stop crossed at once: released 0.13 s after it was placed and about 0.02 s after the freeze, filled by the venue 0.25 s later (times of `engine.log`; the moment of the freeze is inferred from the commands around it, not recorded). The "5.0 s" of the output is when the script looked, not when it crossed. The server was told at 30 s, killed at 60 s, replaced and current at 67.3 s; the stop filled once.
   - Server killed with an order on its way: the client was told `unknown`; the new server, asked by the command, told `accepted` with the number of the venue, and the venue had it once.
   - Engine killed: the server went on, a new engine was current in 5.6 s, nothing lost or doubled.
   - The recovered server closed both positions and canceled both orders. Read back flat by the witness and by a new server; result of the two positions: -0.35 and -0.34 USD.
   - The script ended with FAIL in this last step by its own error: it asked to cancel the closing order too, already filled, and TickBrew refused it, as it must. The trace of the commands shows that the witness had nothing left to clean. Corrected in the script; not run again.
+- **L19 (2026-12-29), what the maintainer saw**, verbatim: "No, cTrader mostró las posiciones y tus ejecuciones, lo único que no llegué a ver nunca fue un stop, no se si esté fue marcado en el servidor del broker o solo lo ejecutó el lado virtual de TickBrew...". It was only on the side of TickBrew, as asked (`custody` `local`): the venue received a market order when the price crossed. The maintainer watched the server and the engine
+  recover on the demo account: `verified` for those rows. S7 again, by Helium with the outputs of the examples and of the demo run: every case PASS but the stop of the systemd example, whose output was read before the units ended; run again and read when both were inactive.
