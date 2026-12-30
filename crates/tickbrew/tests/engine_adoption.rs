@@ -472,26 +472,35 @@ fn another_engine_configuration_is_refused_and_another_user_list_is_taken_back()
 #[test]
 fn the_engine_config_that_serve_writes_is_not_read_for_the_comparison_however_it_is_named() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let scratch = Scratch::new();
-    // Another spelling of the file `serve` writes: what is in it now is not what an engine started now would read.
-    let spelled = format!("{}/../rt/engine-config.json", scratch.rt().display());
-    let mut args = scratch.engine_args();
-    args.extend(["--engine-arg", "--config", "--engine-arg", &spelled].map(str::to_owned));
-    let mut first = scratch.serve(&args);
-    first.addr();
-    let engine = scratch.engine();
-    first.kill();
+    // Another spelling of the file `serve` writes, and a symbolic link to it: what is in it now is not what an
+    // engine started now would read.
+    for link in [false, true] {
+        let scratch = Scratch::new();
+        let named = if link {
+            let link = scratch.path("link.json");
+            std::os::unix::fs::symlink(scratch.rt().join("engine-config.json"), &link).unwrap();
+            link.display().to_string()
+        } else {
+            format!("{}/../rt/engine-config.json", scratch.rt().display())
+        };
+        let mut args = scratch.engine_args();
+        args.extend(["--engine-arg", "--config", "--engine-arg", &named].map(str::to_owned));
+        let mut first = scratch.serve(&args);
+        first.addr();
+        let engine = scratch.engine();
+        first.kill();
 
-    std::fs::write(
-        scratch.rt().join("engine-config.json"),
-        "not a configuration",
-    )
-    .unwrap();
-    let mut second = scratch.serve(&args);
-    second.addr();
-    second.wait_said("taking back");
-    assert_eq!(scratch.engine(), engine);
-    assert_eq!(second.stop(), Some(0), "{}", second.said());
+        std::fs::write(
+            scratch.rt().join("engine-config.json"),
+            "not a configuration",
+        )
+        .unwrap();
+        let mut second = scratch.serve(&args);
+        second.addr();
+        second.wait_said("taking back");
+        assert_eq!(scratch.engine(), engine);
+        assert_eq!(second.stop(), Some(0), "{}", second.said());
+    }
 }
 
 /// What listens on the engine socket of `scratch` in place of an engine: `answer` gets each connection.

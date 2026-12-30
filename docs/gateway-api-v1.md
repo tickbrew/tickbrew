@@ -65,6 +65,13 @@ what the engine reported.
   during startup, or an engine that is there and is not the one configured), and `1` for anything else (locks
   taken, port in use, an engine that cannot be taken back or ended, engine failure). See
   `docs/gateway-recovery.md` § The contract of a server that can be watched for the full health and exit contract.
+- `tickbrew engine-stop [--runtime-dir <dir>] [--state-dir <dir>] [--engine-socket <path>]`, with the defaults of
+  `serve`, stops in order an engine that was left without a server (`docs/engine-outlives-gateway.md` § The
+  Gateway). It takes the locks of `serve` and holds them until it ends, so no server starts or takes the engine
+  back meanwhile. It creates no state directory, sends SIGTERM only and never kills. Exit statuses: `0` the engine
+  ended, or there was none (one line on stdout); `1` a server runs there or is frozen (stop that one: SIGTERM stops
+  both), another program is using the engine, what listens cannot be signaled, or it did not end within 15 s of
+  SIGTERM; `2` wrong arguments, or a directory that `serve` refuses. With `1` and `2` the reason goes to stderr.
 - `tickbrew guard [-- <serve arguments>]` keeps one `serve` running by those statuses and that health socket; nothing
   depends on it. See `docs/gateway-recovery.md` § The guard.
 - The client only knows `server_url` and a token.

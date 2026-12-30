@@ -356,14 +356,15 @@ impl TakenBack {
 
     /// Whether it has ended, for who stops it and has to say so: without a handle another listener proves
     /// nothing while the settings file is held.
-    async fn has_surely_ended(&self, socket: &Path) -> bool {
+    pub async fn has_surely_ended(&self, socket: &Path) -> bool {
         match self.process.has_ended() {
             Some(ended) => ended,
             None => !self.holds_settings() && self.has_ended(socket).await,
         }
     }
 
-    fn holds_settings(&self) -> bool {
+    /// Whether its settings file is still held.
+    pub fn holds_settings(&self) -> bool {
         is_locked(&lock_path_for(&self.settings_file))
     }
 }
