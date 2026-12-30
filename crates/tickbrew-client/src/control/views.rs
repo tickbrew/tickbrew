@@ -5,7 +5,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use serde_json::{Map, Value, json};
 use tickbrew_client_core::{
-    AccountLink, AccountView, Bar, EngineView, StreamStatus, types::Position,
+    AccountLink, AccountView, Bar, EngineStatus, EngineView, StreamStatus,
+    control::ControlModule,
+    types::{Balance, ExternalOrder, InstrumentEntry, Link, Order, Position, Quote},
 };
 
 use crate::{
@@ -13,9 +15,9 @@ use crate::{
         BannerTone, InstrumentIndex, OrderFilter, account_link_banner_with_engine,
         account_of_instrument, build_account_summary_with_engine, build_order_rows,
         build_watchlist_rows_indexed, decode_segment, engine_is_down, interval_ns,
-        is_engine_link_lost, parse_watchlist_symbols, stream_banner, worst_stream_banner,
+        is_engine_link_lost, parse_watchlist_symbols, stream_banner,
     },
-    state::{AppState, display_symbol},
+    state::{AccountOption, AppState, display_symbol},
     ui::chart::Charts,
 };
 
@@ -31,6 +33,486 @@ pub(super) fn stream_status_code(status: &StreamStatus) -> &'static str {
         StreamStatus::Forbidden => "forbidden",
         StreamStatus::Removed => "removed",
         StreamStatus::Failed { .. } => "failed",
+    }
+}
+
+fn stream_severity(status: &StreamStatus) -> u8 {
+    match status {
+        StreamStatus::Current => 0,
+        StreamStatus::Loading => 1,
+        StreamStatus::NotAvailable { .. } | StreamStatus::Removed => 2,
+        StreamStatus::LinkLost { .. } => 3,
+        StreamStatus::Failed { .. } => 4,
+        StreamStatus::Forbidden => 5,
+    }
+}
+
+fn worst_stream_status<'a>(
+    statuses: impl IntoIterator<Item = &'a StreamStatus>,
+) -> Option<&'a StreamStatus> {
+    statuses.into_iter().max_by_key(|s| stream_severity(s))
+}
+
+fn opt_arc_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+struct LinkAndEngineKey {
+    link_status: Option<StreamStatus>,
+    link_value: Option<Arc<Link>>,
+    engine_status: Option<StreamStatus>,
+    engine_value: Option<Arc<EngineStatus>>,
+    gateway_link_lost: bool,
+    engine_down: bool,
+}
+
+impl PartialEq for LinkAndEngineKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.link_status == other.link_status
+            && opt_arc_eq(&self.link_value, &other.link_value)
+            && self.engine_status == other.engine_status
+            && opt_arc_eq(&self.engine_value, &other.engine_value)
+            && self.gateway_link_lost == other.gateway_link_lost
+            && self.engine_down == other.engine_down
+    }
+}
+
+impl LinkAndEngineKey {
+    fn capture(state: &AppState) -> Self {
+        let av = state.active_account_view();
+        Self {
+            link_status: av.map(|v| v.link.status.clone()),
+            link_value: av.and_then(|v| v.link.value.as_ref().map(Arc::clone)),
+            engine_status: state.engine_view.as_ref().map(|e| e.status.clone()),
+            engine_value: state
+                .engine_view
+                .as_ref()
+                .and_then(|e| e.engine.as_ref().map(Arc::clone)),
+            gateway_link_lost: state.is_gateway_link_lost(),
+            engine_down: state.is_engine_down(),
+        }
+    }
+}
+
+struct QuoteKeyEntry {
+    path: String,
+    status: StreamStatus,
+    quote: Option<Arc<Quote>>,
+    total: u64,
+}
+
+impl PartialEq for QuoteKeyEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.status == other.status
+            && self.total == other.total
+            && opt_arc_eq(&self.quote, &other.quote)
+    }
+}
+
+/// Cheap pointer/revision fingerprint of the state inputs of one `client:/views/<id>` target.
+/// Two keys compare equal iff every underlying `Arc`, status, revision and view parameter matches.
+#[derive(PartialEq)]
+pub(super) struct ViewSourceKey(ViewSourceKeyKind);
+
+enum ViewSourceKeyKind {
+    Chart {
+        ws_gen: u64,
+        ws_rev: u64,
+        instrument: Option<String>,
+        pending_view_rebind: bool,
+        pending_account_rebind: bool,
+        interval: String,
+        selected_account: Option<String>,
+        account_path: Option<String>,
+        instruments_status: Option<StreamStatus>,
+        instruments_items: Option<Arc<Vec<Arc<InstrumentEntry>>>>,
+        quote_status: Option<StreamStatus>,
+        quote_value: Option<Arc<Quote>>,
+        bars: Option<Arc<Vec<Bar>>>,
+        bars_interval_ns: Option<u64>,
+        bars_since_ns: Option<u64>,
+        bars_price_side: Option<&'static str>,
+        visible_range: Option<(u64, u64)>,
+        at_latest: Option<bool>,
+        link_engine: LinkAndEngineKey,
+    },
+    Watchlist {
+        ws_gen: u64,
+        ws_rev: u64,
+        bound_instrument: Option<String>,
+        selected_account: Option<String>,
+        account_path: Option<String>,
+        instruments_status: Option<StreamStatus>,
+        instruments_items: Option<Arc<Vec<Arc<InstrumentEntry>>>>,
+        quotes: Vec<QuoteKeyEntry>,
+        link_engine: LinkAndEngineKey,
+    },
+    Positions {
+        show_closed: bool,
+        selected_account: Option<String>,
+        account_path: Option<String>,
+        positions_status: Option<StreamStatus>,
+        positions_items: Option<Arc<Vec<Arc<Position>>>>,
+        link_engine: LinkAndEngineKey,
+    },
+    Orders {
+        order_filter: OrderFilter,
+        selected_account: Option<String>,
+        account_path: Option<String>,
+        orders_status: Option<StreamStatus>,
+        orders_items: Option<Arc<Vec<Arc<Order>>>>,
+        ext_orders_status: Option<StreamStatus>,
+        ext_orders_items: Option<Arc<Vec<Arc<ExternalOrder>>>>,
+        link_engine: LinkAndEngineKey,
+    },
+    Account {
+        selected_account: Option<String>,
+        account_path: Option<String>,
+        selected_meta: Option<AccountOption>,
+        balance_status: Option<StreamStatus>,
+        balance_value: Option<Arc<Balance>>,
+        positions_status: Option<StreamStatus>,
+        positions_items: Option<Arc<Vec<Arc<Position>>>>,
+        orders_status: Option<StreamStatus>,
+        orders_items: Option<Arc<Vec<Arc<Order>>>>,
+        ext_orders_status: Option<StreamStatus>,
+        ext_orders_items: Option<Arc<Vec<Arc<ExternalOrder>>>>,
+        instruments_status: Option<StreamStatus>,
+        instruments_items: Option<Arc<Vec<Arc<InstrumentEntry>>>>,
+        link_engine: LinkAndEngineKey,
+    },
+    Other,
+}
+
+impl PartialEq for ViewSourceKeyKind {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Chart {
+                    ws_gen: a_wg,
+                    ws_rev: a_wr,
+                    instrument: a_inst,
+                    pending_view_rebind: a_pvr,
+                    pending_account_rebind: a_par,
+                    interval: a_iv,
+                    selected_account: a_sa,
+                    account_path: a_ap,
+                    instruments_status: a_is,
+                    instruments_items: a_ii,
+                    quote_status: a_qs,
+                    quote_value: a_qv,
+                    bars: a_b,
+                    bars_interval_ns: a_bi,
+                    bars_since_ns: a_bs,
+                    bars_price_side: a_bp,
+                    visible_range: a_vr,
+                    at_latest: a_al,
+                    link_engine: a_le,
+                },
+                Self::Chart {
+                    ws_gen: b_wg,
+                    ws_rev: b_wr,
+                    instrument: b_inst,
+                    pending_view_rebind: b_pvr,
+                    pending_account_rebind: b_par,
+                    interval: b_iv,
+                    selected_account: b_sa,
+                    account_path: b_ap,
+                    instruments_status: b_is,
+                    instruments_items: b_ii,
+                    quote_status: b_qs,
+                    quote_value: b_qv,
+                    bars: b_b,
+                    bars_interval_ns: b_bi,
+                    bars_since_ns: b_bs,
+                    bars_price_side: b_bp,
+                    visible_range: b_vr,
+                    at_latest: b_al,
+                    link_engine: b_le,
+                },
+            ) => {
+                a_wg == b_wg
+                    && a_wr == b_wr
+                    && a_inst == b_inst
+                    && a_pvr == b_pvr
+                    && a_par == b_par
+                    && a_iv == b_iv
+                    && a_sa == b_sa
+                    && a_ap == b_ap
+                    && a_is == b_is
+                    && opt_arc_eq(a_ii, b_ii)
+                    && a_qs == b_qs
+                    && opt_arc_eq(a_qv, b_qv)
+                    && opt_arc_eq(a_b, b_b)
+                    && a_bi == b_bi
+                    && a_bs == b_bs
+                    && a_bp == b_bp
+                    && a_vr == b_vr
+                    && a_al == b_al
+                    && a_le == b_le
+            }
+            (
+                Self::Watchlist {
+                    ws_gen: a_wg,
+                    ws_rev: a_wr,
+                    bound_instrument: a_bi,
+                    selected_account: a_sa,
+                    account_path: a_ap,
+                    instruments_status: a_is,
+                    instruments_items: a_ii,
+                    quotes: a_q,
+                    link_engine: a_le,
+                },
+                Self::Watchlist {
+                    ws_gen: b_wg,
+                    ws_rev: b_wr,
+                    bound_instrument: b_bi,
+                    selected_account: b_sa,
+                    account_path: b_ap,
+                    instruments_status: b_is,
+                    instruments_items: b_ii,
+                    quotes: b_q,
+                    link_engine: b_le,
+                },
+            ) => {
+                a_wg == b_wg
+                    && a_wr == b_wr
+                    && a_bi == b_bi
+                    && a_sa == b_sa
+                    && a_ap == b_ap
+                    && a_is == b_is
+                    && opt_arc_eq(a_ii, b_ii)
+                    && a_q == b_q
+                    && a_le == b_le
+            }
+            (
+                Self::Positions {
+                    show_closed: a_sc,
+                    selected_account: a_sa,
+                    account_path: a_ap,
+                    positions_status: a_ps,
+                    positions_items: a_pi,
+                    link_engine: a_le,
+                },
+                Self::Positions {
+                    show_closed: b_sc,
+                    selected_account: b_sa,
+                    account_path: b_ap,
+                    positions_status: b_ps,
+                    positions_items: b_pi,
+                    link_engine: b_le,
+                },
+            ) => {
+                a_sc == b_sc
+                    && a_sa == b_sa
+                    && a_ap == b_ap
+                    && a_ps == b_ps
+                    && opt_arc_eq(a_pi, b_pi)
+                    && a_le == b_le
+            }
+            (
+                Self::Orders {
+                    order_filter: a_of,
+                    selected_account: a_sa,
+                    account_path: a_ap,
+                    orders_status: a_os,
+                    orders_items: a_oi,
+                    ext_orders_status: a_es,
+                    ext_orders_items: a_ei,
+                    link_engine: a_le,
+                },
+                Self::Orders {
+                    order_filter: b_of,
+                    selected_account: b_sa,
+                    account_path: b_ap,
+                    orders_status: b_os,
+                    orders_items: b_oi,
+                    ext_orders_status: b_es,
+                    ext_orders_items: b_ei,
+                    link_engine: b_le,
+                },
+            ) => {
+                a_of == b_of
+                    && a_sa == b_sa
+                    && a_ap == b_ap
+                    && a_os == b_os
+                    && opt_arc_eq(a_oi, b_oi)
+                    && a_es == b_es
+                    && opt_arc_eq(a_ei, b_ei)
+                    && a_le == b_le
+            }
+            (
+                Self::Account {
+                    selected_account: a_sa,
+                    account_path: a_ap,
+                    selected_meta: a_sm,
+                    balance_status: a_bs,
+                    balance_value: a_bv,
+                    positions_status: a_ps,
+                    positions_items: a_pi,
+                    orders_status: a_os,
+                    orders_items: a_oi,
+                    ext_orders_status: a_es,
+                    ext_orders_items: a_ei,
+                    instruments_status: a_is,
+                    instruments_items: a_ii,
+                    link_engine: a_le,
+                },
+                Self::Account {
+                    selected_account: b_sa,
+                    account_path: b_ap,
+                    selected_meta: b_sm,
+                    balance_status: b_bs,
+                    balance_value: b_bv,
+                    positions_status: b_ps,
+                    positions_items: b_pi,
+                    orders_status: b_os,
+                    orders_items: b_oi,
+                    ext_orders_status: b_es,
+                    ext_orders_items: b_ei,
+                    instruments_status: b_is,
+                    instruments_items: b_ii,
+                    link_engine: b_le,
+                },
+            ) => {
+                a_sa == b_sa
+                    && a_ap == b_ap
+                    && a_sm == b_sm
+                    && a_bs == b_bs
+                    && opt_arc_eq(a_bv, b_bv)
+                    && a_ps == b_ps
+                    && opt_arc_eq(a_pi, b_pi)
+                    && a_os == b_os
+                    && opt_arc_eq(a_oi, b_oi)
+                    && a_es == b_es
+                    && opt_arc_eq(a_ei, b_ei)
+                    && a_is == b_is
+                    && opt_arc_eq(a_ii, b_ii)
+                    && a_le == b_le
+            }
+            (Self::Other, Self::Other) => true,
+            _ => false,
+        }
+    }
+}
+
+impl ViewSourceKey {
+    pub(super) fn capture(
+        state: &AppState,
+        charts: &Charts,
+        view_id: &str,
+        module: ControlModule,
+    ) -> Self {
+        let av = state.active_account_view();
+        let link_engine = LinkAndEngineKey::capture(state);
+        let kind = match module {
+            ControlModule::Chart => {
+                let instrument = state.workspace.instrument_of(view_id).map(str::to_owned);
+                let quote = instrument
+                    .as_deref()
+                    .and_then(|inst| state.active_quotes().and_then(|q| q.get(inst)));
+                let bars = instrument
+                    .as_deref()
+                    .and_then(|inst| state.active_bars(inst));
+                ViewSourceKeyKind::Chart {
+                    ws_gen: state.workspace_generation,
+                    ws_rev: state.workspace.revision,
+                    instrument,
+                    pending_view_rebind: state.is_view_pending_rebind(view_id),
+                    pending_account_rebind: state.is_pending_account_rebind(),
+                    interval: state.interval.clone(),
+                    selected_account: state.selected_account.clone(),
+                    account_path: state.live_data.account_path.clone(),
+                    instruments_status: av.map(|v| v.instruments.status.clone()),
+                    instruments_items: av.map(|v| Arc::clone(&v.instruments.items)),
+                    quote_status: quote.map(|q| q.status.clone()),
+                    quote_value: quote.and_then(|q| q.quote.as_ref().map(Arc::clone)),
+                    bars: bars.map(|b| Arc::clone(&b.bars)),
+                    bars_interval_ns: bars.map(|b| b.interval_ns),
+                    bars_since_ns: bars.and_then(|b| b.since_ns),
+                    bars_price_side: bars.map(|b| b.price_side),
+                    visible_range: charts.visible_range(state, view_id),
+                    at_latest: charts.at_latest(state, view_id),
+                    link_engine,
+                }
+            }
+            ControlModule::Watchlist => {
+                let quotes = state
+                    .active_quotes()
+                    .map(|map| {
+                        map.iter()
+                            .map(|(k, v)| QuoteKeyEntry {
+                                path: k.clone(),
+                                status: v.status.clone(),
+                                quote: v.quote.as_ref().map(Arc::clone),
+                                total: v.total,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ViewSourceKeyKind::Watchlist {
+                    ws_gen: state.workspace_generation,
+                    ws_rev: state.workspace.revision,
+                    bound_instrument: state
+                        .instrument_of_active_account(view_id)
+                        .map(str::to_owned),
+                    selected_account: state.selected_account.clone(),
+                    account_path: state.live_data.account_path.clone(),
+                    instruments_status: av.map(|v| v.instruments.status.clone()),
+                    instruments_items: av.map(|v| Arc::clone(&v.instruments.items)),
+                    quotes,
+                    link_engine,
+                }
+            }
+            ControlModule::Positions => ViewSourceKeyKind::Positions {
+                show_closed: state.show_closed_positions,
+                selected_account: state.selected_account.clone(),
+                account_path: state.live_data.account_path.clone(),
+                positions_status: av.map(|v| v.positions.status.clone()),
+                positions_items: av.map(|v| Arc::clone(&v.positions.items)),
+                link_engine,
+            },
+            ControlModule::Orders => ViewSourceKeyKind::Orders {
+                order_filter: state.order_filter,
+                selected_account: state.selected_account.clone(),
+                account_path: state.live_data.account_path.clone(),
+                orders_status: av.map(|v| v.orders.status.clone()),
+                orders_items: av.map(|v| Arc::clone(&v.orders.items)),
+                ext_orders_status: av.map(|v| v.external_orders.status.clone()),
+                ext_orders_items: av.map(|v| Arc::clone(&v.external_orders.items)),
+                link_engine,
+            },
+            ControlModule::Account => {
+                let selected_meta = state
+                    .selected_account
+                    .as_deref()
+                    .and_then(|sel| state.accounts.iter().find(|a| a.path == sel))
+                    .cloned();
+                ViewSourceKeyKind::Account {
+                    selected_account: state.selected_account.clone(),
+                    account_path: state.live_data.account_path.clone(),
+                    selected_meta,
+                    balance_status: av.map(|v| v.balance.status.clone()),
+                    balance_value: av.and_then(|v| v.balance.value.as_ref().map(Arc::clone)),
+                    positions_status: av.map(|v| v.positions.status.clone()),
+                    positions_items: av.map(|v| Arc::clone(&v.positions.items)),
+                    orders_status: av.map(|v| v.orders.status.clone()),
+                    orders_items: av.map(|v| Arc::clone(&v.orders.items)),
+                    ext_orders_status: av.map(|v| v.external_orders.status.clone()),
+                    ext_orders_items: av.map(|v| Arc::clone(&v.external_orders.items)),
+                    instruments_status: av.map(|v| v.instruments.status.clone()),
+                    instruments_items: av.map(|v| Arc::clone(&v.instruments.items)),
+                    link_engine,
+                }
+            }
+            _ => ViewSourceKeyKind::Other,
+        };
+        Self(kind)
     }
 }
 
@@ -75,12 +557,16 @@ fn bar_json(bar: &Bar) -> Value {
     })
 }
 
-struct ChartSnapshot {
+pub(super) struct ChartSnapshot {
     header: Map<String, Value>,
     bars: Option<Arc<Vec<Bar>>>,
 }
 
-fn chart_snapshot(state: &AppState, charts: &Charts, view_id: &str) -> Option<ChartSnapshot> {
+pub(super) fn chart_snapshot(
+    state: &AppState,
+    charts: &Charts,
+    view_id: &str,
+) -> Option<ChartSnapshot> {
     let view = state
         .workspace
         .layout
@@ -298,12 +784,12 @@ fn chart_snapshot(state: &AppState, charts: &Charts, view_id: &str) -> Option<Ch
         })
         .unwrap_or(Value::Null);
 
-    let visible_range = charts
-        .visible_range(&view.id)
+    let visible_range = bars_view
+        .and_then(|_| charts.visible_range(state, &view.id))
         .map(|(from, to)| json!({ "from": from, "to": to }))
         .unwrap_or(Value::Null);
-    let following_latest = charts
-        .at_latest(&view.id)
+    let following_latest = bars_view
+        .and_then(|_| charts.at_latest(state, &view.id))
         .map(Value::Bool)
         .unwrap_or(Value::Null);
 
@@ -353,52 +839,38 @@ fn chart_full_value(snapshot: &ChartSnapshot, include_update_tag: bool) -> Value
     Value::Object(obj)
 }
 
-/// Incremental watch state for one chart view: sends a `"snapshot"` first (and on series reset),
-/// then `"delta"` events with `bars_upserted` so a quote update never resends the full series.
+/// Incremental watch state for one chart view: sends a `"snapshot"` first (and whenever a delta
+/// applied to the previously sent bars would not reproduce a fresh read verbatim), then `"delta"`
+/// events with `bars_upserted` when only the last bar changed or new bars appended within the
+/// 500-bar read window.
 #[derive(Default)]
 pub(super) struct ChartWatchState {
     last_header: Option<Map<String, Value>>,
     last_bars: Option<Arc<Vec<Bar>>>,
-    last_len: usize,
-    last_first_start_ns: Option<u64>,
-    last_bar: Option<Bar>,
-    last_prev_bar: Option<Bar>,
 }
 
 impl ChartWatchState {
-    pub(super) fn next_event(
-        &mut self,
-        state: &AppState,
-        charts: &Charts,
-        view_id: &str,
-    ) -> Option<Value> {
-        let snapshot = chart_snapshot(state, charts, view_id)?;
+    pub(super) fn next_event_from_snapshot(&mut self, snapshot: &ChartSnapshot) -> Option<Value> {
         let header_changed = self.last_header.as_ref() != Some(&snapshot.header);
 
         let event = match (&self.last_header, &self.last_bars, &snapshot.bars) {
-            (None, _, _) => Some(chart_full_value(&snapshot, true)),
+            (None, _, _) => Some(chart_full_value(snapshot, true)),
             (Some(_), None, None) => {
                 if header_changed {
-                    Some(chart_full_value(&snapshot, true))
+                    Some(chart_full_value(snapshot, true))
                 } else {
                     None
                 }
             }
             (Some(_), None, Some(_)) | (Some(_), Some(_), None) => {
-                Some(chart_full_value(&snapshot, true))
+                Some(chart_full_value(snapshot, true))
             }
             (Some(prev_header), Some(prev_arc), Some(curr_arc)) => {
-                let same_series = prev_header.get("instrument")
-                    == snapshot.header.get("instrument")
-                    && prev_header.get("interval_ns") == snapshot.header.get("interval_ns")
-                    && self.last_len > 0
-                    && curr_arc.len() >= self.last_len
-                    && curr_arc.first().map(|b| b.start_ns) == self.last_first_start_ns
-                    && (self.last_len < 2
-                        || curr_arc.get(self.last_len - 2) == self.last_prev_bar.as_ref());
+                let same_meta = prev_header.get("instrument") == snapshot.header.get("instrument")
+                    && prev_header.get("interval_ns") == snapshot.header.get("interval_ns");
 
-                if !same_series {
-                    Some(chart_full_value(&snapshot, true))
+                if !same_meta {
+                    Some(chart_full_value(snapshot, true))
                 } else if Arc::ptr_eq(prev_arc, curr_arc) {
                     if !header_changed {
                         None
@@ -414,52 +886,50 @@ impl ChartWatchState {
                         Some(Value::Object(obj))
                     }
                 } else {
-                    let start = if curr_arc.get(self.last_len - 1) == self.last_bar.as_ref() {
-                        self.last_len
+                    let prev_win = &prev_arc[prev_arc.len().saturating_sub(MAX_CHART_BARS)..];
+                    let curr_win = &curr_arc[curr_arc.len().saturating_sub(MAX_CHART_BARS)..];
+                    let m = prev_win.len();
+                    let can_delta = m > 0
+                        && curr_win.len() >= m
+                        && prev_win[..m - 1] == curr_win[..m - 1]
+                        && prev_win[m - 1].start_ns == curr_win[m - 1].start_ns
+                        && curr_win[m - 1..]
+                            .windows(2)
+                            .all(|w| w[1].start_ns > w[0].start_ns);
+                    if !can_delta {
+                        Some(chart_full_value(snapshot, true))
                     } else {
-                        self.last_len - 1
-                    };
-                    let changed_bars = &curr_arc[start..];
-                    if changed_bars.is_empty() && !header_changed {
-                        None
-                    } else if changed_bars.len() > MAX_CHART_BARS {
-                        Some(chart_full_value(&snapshot, true))
-                    } else {
-                        let mut obj = snapshot.header.clone();
-                        obj.insert("update".to_owned(), json!("delta"));
-                        obj.insert(
-                            "bars_upserted".to_owned(),
-                            Value::Array(changed_bars.iter().map(bar_json).collect()),
-                        );
-                        obj.insert("bars_total".to_owned(), json!(curr_arc.len()));
-                        obj.insert(
-                            "bars_truncated".to_owned(),
-                            json!(curr_arc.len() > MAX_CHART_BARS),
-                        );
-                        Some(Value::Object(obj))
+                        let start = if prev_win[m - 1] == curr_win[m - 1] {
+                            m
+                        } else {
+                            m - 1
+                        };
+                        let changed = &curr_win[start..];
+                        let total_changed = prev_arc.len() != curr_arc.len();
+                        if changed.is_empty() && !header_changed && !total_changed {
+                            None
+                        } else {
+                            let mut obj = snapshot.header.clone();
+                            obj.insert("update".to_owned(), json!("delta"));
+                            obj.insert(
+                                "bars_upserted".to_owned(),
+                                Value::Array(changed.iter().map(bar_json).collect()),
+                            );
+                            obj.insert("bars_total".to_owned(), json!(curr_arc.len()));
+                            obj.insert(
+                                "bars_truncated".to_owned(),
+                                json!(curr_arc.len() > MAX_CHART_BARS),
+                            );
+                            Some(Value::Object(obj))
+                        }
                     }
                 }
             }
         };
 
         if event.is_some() {
-            self.last_header = Some(snapshot.header);
-            match snapshot.bars {
-                Some(curr) => {
-                    self.last_len = curr.len();
-                    self.last_first_start_ns = curr.first().map(|b| b.start_ns);
-                    self.last_bar = curr.last().cloned();
-                    self.last_prev_bar = (curr.len() >= 2).then(|| curr[curr.len() - 2].clone());
-                    self.last_bars = Some(curr);
-                }
-                None => {
-                    self.last_bars = None;
-                    self.last_len = 0;
-                    self.last_first_start_ns = None;
-                    self.last_bar = None;
-                    self.last_prev_bar = None;
-                }
-            }
+            self.last_header = Some(snapshot.header.clone());
+            self.last_bars = snapshot.bars.as_ref().map(Arc::clone);
         }
 
         event
@@ -553,27 +1023,24 @@ fn read_watchlist(state: &AppState, view_id: &str) -> Option<Value> {
             statuses.push(&qv.status);
         }
     }
-    let worst_banner = worst_stream_banner(statuses.iter().copied());
+    let worst = worst_stream_status(statuses.iter().copied());
     let (status, stale, notice) = if account_view.is_none() {
         ("loading", false, Some("Loading...".to_owned()))
-    } else if let Some(b) = worst_banner {
-        let code = statuses
-            .iter()
-            .find_map(|s| match s {
-                StreamStatus::LinkLost { .. } => Some("link_lost"),
-                StreamStatus::Forbidden => Some("forbidden"),
-                StreamStatus::Failed { .. } => Some("failed"),
-                StreamStatus::NotAvailable { .. } => Some("not_available"),
-                StreamStatus::Removed => Some("removed"),
-                _ => None,
-            })
-            .unwrap_or("stale");
-        (code, true, Some(b.text.into_owned()))
+    } else if let Some(w) = worst
+        && w.is_fault()
+    {
+        (
+            stream_status_code(w),
+            w.is_stale(),
+            stream_banner(w).map(|b| b.text.into_owned()),
+        )
     } else if engine_lost {
         let msg = account_view
             .and_then(|v| account_link_banner_with_engine(v, state.engine_view.as_ref()))
             .map(|b| b.text.into_owned());
         ("engine_link_lost", true, msg)
+    } else if worst == Some(&StreamStatus::Loading) {
+        ("loading", false, Some("Loading...".to_owned()))
     } else {
         ("current", false, None)
     };
@@ -607,13 +1074,19 @@ fn read_watchlist(state: &AppState, view_id: &str) -> Option<Value> {
         })
         .collect();
 
+    let rows_value = if rows_json.is_empty() && status != "current" {
+        Value::Null
+    } else {
+        Value::Array(rows_json)
+    };
+
     Some(json!({
         "id": view.id,
         "kind": "watchlist",
         "status": status,
         "stale": stale,
         "notice": notice,
-        "rows": rows_json,
+        "rows": rows_value,
     }))
 }
 
@@ -714,6 +1187,8 @@ fn read_positions(state: &AppState, view_id: &str) -> Option<Value> {
         link_state_override(account_view, state.engine_view.as_ref())
     {
         (code, is_stale, msg)
+    } else if *stream_status == StreamStatus::Loading {
+        ("loading", false, Some("Loading...".to_owned()))
     } else {
         ("current", false, None)
     };
@@ -772,6 +1247,12 @@ fn read_positions(state: &AppState, view_id: &str) -> Option<Value> {
         })
         .collect();
 
+    let rows_value = if rows.is_empty() && status != "current" {
+        Value::Null
+    } else {
+        Value::Array(rows)
+    };
+
     Some(json!({
         "id": view.id,
         "kind": "positions",
@@ -779,7 +1260,7 @@ fn read_positions(state: &AppState, view_id: &str) -> Option<Value> {
         "stale": stale,
         "notice": notice,
         "show_closed": show_closed,
-        "rows": rows,
+        "rows": rows_value,
     }))
 }
 
@@ -813,60 +1294,23 @@ fn read_orders(state: &AppState, view_id: &str) -> Option<Value> {
 
     let ord_status = &account_view.orders.status;
     let ext_status = &account_view.external_orders.status;
-    let both_empty =
-        account_view.orders.items.is_empty() && account_view.external_orders.items.is_empty();
+    let worst = worst_stream_status([ord_status, ext_status]).expect("two streams");
 
-    if both_empty
-        && (*ord_status == StreamStatus::Loading || *ext_status == StreamStatus::Loading)
-        && !ord_status.is_fault()
-        && !ext_status.is_fault()
+    let (status, stale, notice) = if worst.is_fault() {
+        (
+            stream_status_code(worst),
+            worst.is_stale(),
+            stream_banner(worst).map(|b| b.text.into_owned()),
+        )
+    } else if let Some((code, is_stale, msg)) =
+        link_state_override(account_view, state.engine_view.as_ref())
     {
-        return Some(json!({
-            "id": view.id,
-            "kind": "orders",
-            "status": "loading",
-            "stale": false,
-            "notice": "Loading...",
-            "filter": filter_str,
-            "rows": null,
-        }));
-    }
-
-    let worst_stream = worst_stream_banner([ord_status, ext_status]);
-    let worst_code = [ord_status, ext_status].into_iter().find_map(|s| match s {
-        StreamStatus::LinkLost { .. } => Some(("link_lost", true)),
-        StreamStatus::Forbidden => Some(("forbidden", false)),
-        StreamStatus::Failed { .. } => Some(("failed", true)),
-        StreamStatus::NotAvailable { .. } => Some(("not_available", true)),
-        StreamStatus::Removed => Some(("removed", false)),
-        _ => None,
-    });
-
-    if both_empty
-        && let Some((code, is_stale)) = worst_code
-        && code != "link_lost"
-    {
-        return Some(json!({
-            "id": view.id,
-            "kind": "orders",
-            "status": code,
-            "stale": is_stale,
-            "notice": worst_stream.map(|b| b.text.into_owned()),
-            "filter": filter_str,
-            "rows": null,
-        }));
-    }
-
-    let (status, stale, notice) =
-        if let (Some((code, is_stale)), Some(b)) = (worst_code, worst_stream) {
-            (code, is_stale, Some(b.text.into_owned()))
-        } else if let Some((code, is_stale, msg)) =
-            link_state_override(account_view, state.engine_view.as_ref())
-        {
-            (code, is_stale, msg)
-        } else {
-            ("current", false, None)
-        };
+        (code, is_stale, msg)
+    } else if *worst == StreamStatus::Loading {
+        ("loading", false, Some("Loading...".to_owned()))
+    } else {
+        ("current", false, None)
+    };
 
     let (tz, today) = state.display_clock();
     let built = build_order_rows(
@@ -896,6 +1340,12 @@ fn read_orders(state: &AppState, view_id: &str) -> Option<Value> {
         })
         .collect();
 
+    let rows_value = if rows.is_empty() && status != "current" {
+        Value::Null
+    } else {
+        Value::Array(rows)
+    };
+
     Some(json!({
         "id": view.id,
         "kind": "orders",
@@ -903,7 +1353,7 @@ fn read_orders(state: &AppState, view_id: &str) -> Option<Value> {
         "stale": stale,
         "notice": notice,
         "filter": filter_str,
-        "rows": rows,
+        "rows": rows_value,
     }))
 }
 

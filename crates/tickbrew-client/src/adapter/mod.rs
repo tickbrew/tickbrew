@@ -44,6 +44,16 @@ pub enum MarkStyle {
     Dotted,
 }
 
+/// Whether `ChartPane::set_visible_time_range` can apply a requested UTC range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeCheck {
+    Ok,
+    /// The chart's time scale has no usable width (`<= 1.0`).
+    NoWidth,
+    /// The range is reversed, empty, maps both ends to the same index, or lies outside the bars.
+    Invalid,
+}
+
 /// What the last frame showed.
 #[derive(Debug, Clone, Copy)]
 pub struct Drawn {
@@ -320,32 +330,45 @@ impl ChartPane {
         Some((datetime_to_ns(range.from)?, datetime_to_ns(range.to)?))
     }
 
+    /// Checks whether `set_visible_time_range(from_ns, to_ns)` is accepted by the library's
+    /// `fit_time_range` limits without mutating the current view, using `Chart`'s own time-to-index
+    /// mapping and anchor index.
+    pub fn check_visible_time_range(&self, from_ns: u64, to_ns: u64) -> RangeCheck {
+        if self.bars.is_empty() || from_ns >= to_ns {
+            return RangeCheck::Invalid;
+        }
+        let (Some(from_dt), Some(to_dt)) = (ns_to_datetime(from_ns), ns_to_datetime(to_ns)) else {
+            return RangeCheck::Invalid;
+        };
+        let Some((from, to)) = self
+            .chart
+            .time_to_index(from_dt)
+            .zip(self.chart.time_to_index(to_dt))
+        else {
+            return RangeCheck::Invalid;
+        };
+        let mapping = self.chart.get_chart_mapping();
+        let base_idx = mapping.base_idx as f64;
+        if to <= from || to < -0.5 || from >= base_idx + 1.0 {
+            return RangeCheck::Invalid;
+        }
+        let has_width = self.chart.visible_logical_range().is_some_and(|logical| {
+            let width = (f64::from(logical.right) - f64::from(logical.left) + 1.0)
+                * f64::from(mapping.bar_spacing)
+                + 1.0;
+            width.is_finite() && width > 1.0
+        });
+        if !has_width {
+            return RangeCheck::NoWidth;
+        }
+        RangeCheck::Ok
+    }
+
     /// Checks whether `set_visible_time_range(from_ns, to_ns)` is accepted by the chart's limits
     /// without mutating the current view.
+    #[cfg(test)]
     pub fn can_set_visible_time_range(&self, from_ns: u64, to_ns: u64) -> bool {
-        if self.bars.is_empty() || from_ns >= to_ns {
-            return false;
-        }
-        if ns_to_datetime(from_ns).is_none() || ns_to_datetime(to_ns).is_none() {
-            return false;
-        }
-        let first = self.bars[0].start_ns;
-        let last = self.bars[self.bars.len() - 1].start_ns;
-        let first_step = self
-            .bars
-            .get(1)
-            .map(|next| next.start_ns.saturating_sub(first))
-            .filter(|step| *step > 0)
-            .unwrap_or(self.interval_ns);
-        let last_step = if self.bars.len() >= 2 {
-            last.saturating_sub(self.bars[self.bars.len() - 2].start_ns)
-                .max(1)
-        } else {
-            self.interval_ns
-        };
-        let min_to = first.saturating_sub(first_step / 2);
-        let max_from = last.saturating_add(last_step);
-        to_ns >= min_to && from_ns < max_from
+        self.check_visible_time_range(from_ns, to_ns) == RangeCheck::Ok
     }
 
     /// Fits the chart to `[from_ns, to_ns]` with the library's gesture limits (spacing & edges).
@@ -544,6 +567,48 @@ mod tests {
         // follow_latest brings the latest bar back into sight.
         pane.follow_latest();
         assert!(pane.at_latest());
+    }
+
+    #[test]
+    fn check_visible_time_range_matches_library_on_gaps_and_session_gaps() {
+        let mut pane = ChartPane::new(true);
+        let step_s = 60_u64;
+        let step_ns = step_s * 1_000_000_000;
+        pane.set_interval_ns(step_ns);
+        let base_s = 1_765_000_000_u64;
+        let mut bars: Vec<Bar> = (0..58_u64)
+            .map(|m| bar_at(base_s + m * step_s, "1.1"))
+            .collect();
+        let before_gap_s = base_s + 57 * step_s;
+        let after_7d_s = before_gap_s + 7 * 86_400;
+        let last_s = after_7d_s + 10 * step_s;
+        bars.push(bar_at(after_7d_s, "1.1"));
+        bars.push(bar_at(last_s, "1.1"));
+        let bars = Arc::new(bars);
+        pane.sync_bars(&bars, &look());
+
+        let before_gap_ns = before_gap_s * 1_000_000_000;
+        let last_ns = last_s * 1_000_000_000;
+
+        // Inside a gap where both endpoints map to the same index.
+        assert_eq!(
+            pane.check_visible_time_range(before_gap_ns + 1, before_gap_ns + 2),
+            RangeCheck::Invalid
+        );
+        assert!(!pane.set_visible_time_range(before_gap_ns + 1, before_gap_ns + 2));
+
+        // After the last bar and a 10m session gap: 2m after last is >= base_idx + 1 in 1m bars.
+        assert_eq!(
+            pane.check_visible_time_range(last_ns + 2 * step_ns, last_ns + 5 * step_ns),
+            RangeCheck::Invalid
+        );
+        assert!(!pane.set_visible_time_range(last_ns + 2 * step_ns, last_ns + 5 * step_ns));
+
+        // Valid range is accepted by both check and set.
+        let from = bars[5].start_ns;
+        let to = bars[20].start_ns;
+        assert_eq!(pane.check_visible_time_range(from, to), RangeCheck::Ok);
+        assert!(pane.set_visible_time_range(from, to));
     }
 
     /// Measurement, not a check: `cargo test --release -p tickbrew-client --lib -- --ignored --nocapture`.

@@ -12,7 +12,7 @@ use rust_decimal::Decimal;
 use tickbrew_client_core::{BarsView, StreamStatus, View};
 
 use crate::{
-    adapter::{ChartLook, ChartPane, Drawn, MarkStyle, PriceMark},
+    adapter::{ChartLook, ChartPane, Drawn, MarkStyle, PriceMark, RangeCheck},
     rules::{
         ChartLine, SideTone, account_link_banner_with_engine, account_of_instrument, bar_legend,
         bar_precision, bars_since_text, chart_lines_with_engine, decode_segment, interval_ns,
@@ -33,51 +33,66 @@ struct Slot {
 #[derive(Default)]
 pub struct Charts(HashMap<String, Slot>);
 
+/// Returns `(instrument, bars)` when `view_id` is a chart view that currently has non-empty bars
+/// at the active interval for the selected account.
+pub fn active_chart_bars<'a>(
+    state: &'a AppState,
+    view_id: &str,
+) -> Option<(&'a str, &'a BarsView)> {
+    let view = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.id == view_id && v.kind == "chart")?;
+    let instrument = state.workspace.instrument_of(&view.id)?;
+    let account = state.selected_account.as_deref()?;
+    let account_view = state.active_account_view();
+    let entry = account_view.and_then(|v| {
+        v.instruments
+            .items
+            .iter()
+            .find(|entry| entry.path == instrument)
+    });
+    let absent = account_of_instrument(instrument) != Some(account)
+        || account_view.is_some_and(|v| v.instruments.status.is_current() && entry.is_none());
+    if absent {
+        return None;
+    }
+    let expected_interval = interval_ns(&state.interval);
+    let bars = state
+        .active_bars(instrument)
+        .filter(|bars| bars.interval_ns == expected_interval)
+        .filter(|bars| !bars.bars.is_empty())?;
+    Some((instrument, bars))
+}
+
 impl Charts {
     pub fn retain(&mut self, views: &[View]) {
-        self.0
-            .retain(|id, _| views.iter().any(|view| view.id == *id));
+        self.0.retain(|id, _| {
+            views
+                .iter()
+                .any(|view| view.id == *id && view.kind == "chart")
+        });
     }
 
     /// Synchronizes every chart pane with `state` without drawing, so hidden windows and control
     /// channel operations (`read`, `watch`, `set_range`, `follow_latest`) operate on up-to-date bars.
+    ///
+    /// Panes are kept while their view exists and is a chart so temporary loss of bars or session
+    /// never discards zoom/scroll; a pane is replaced only when bars are present for a different
+    /// instrument or interval.
     pub fn sync_from_state(&mut self, state: &AppState, theme: &Theme) {
         self.retain(&state.workspace.layout.views);
         let (tz, _) = state.display_clock();
         let utc = tz == TimeZone::UTC;
-        let expected_interval = interval_ns(&state.interval);
-        let account = state.selected_account.as_deref();
-        let account_view = state.active_account_view();
         let engine_lost = state.is_engine_down();
 
         for view in &state.workspace.layout.views {
             if view.kind != "chart" {
                 continue;
             }
-            let Some(instrument) = state.workspace.instrument_of(&view.id) else {
-                self.0.remove(&view.id);
-                continue;
-            };
-            let Some(account) = account else {
-                self.0.remove(&view.id);
-                continue;
-            };
-            let entry = account_view.and_then(|v| {
-                v.instruments
-                    .items
-                    .iter()
-                    .find(|entry| entry.path == instrument)
-            });
-            let absent = account_of_instrument(instrument) != Some(account)
-                || account_view
-                    .is_some_and(|v| v.instruments.status.is_current() && entry.is_none());
-            let Some(bars) = state
-                .active_bars(instrument)
-                .filter(|_| !absent)
-                .filter(|bars| bars.interval_ns == expected_interval)
-                .filter(|bars| !bars.bars.is_empty())
-            else {
-                self.0.remove(&view.id);
+            let Some((instrument, bars)) = active_chart_bars(state, &view.id) else {
                 continue;
             };
             let quote_banner = state
@@ -111,35 +126,54 @@ impl Charts {
         }
     }
 
-    pub fn has_bars(&self, view_id: &str) -> bool {
-        self.0
-            .get(view_id)
+    fn active_slot(&self, state: &AppState, view_id: &str) -> Option<&Slot> {
+        let (instrument, bars) = active_chart_bars(state, view_id)?;
+        let slot = self.0.get(view_id)?;
+        (slot.instrument == instrument && slot.interval_ns == bars.interval_ns).then_some(slot)
+    }
+
+    fn active_slot_mut(&mut self, state: &AppState, view_id: &str) -> Option<&mut Slot> {
+        let (instrument, bars) = active_chart_bars(state, view_id)?;
+        let interval_ns = bars.interval_ns;
+        let slot = self.0.get_mut(view_id)?;
+        (slot.instrument == instrument && slot.interval_ns == interval_ns).then_some(slot)
+    }
+
+    pub fn has_bars(&self, state: &AppState, view_id: &str) -> bool {
+        self.active_slot(state, view_id)
             .and_then(|slot| slot.pane.visible_time_range())
             .is_some()
     }
 
-    pub fn visible_range(&self, view_id: &str) -> Option<(u64, u64)> {
-        self.0.get(view_id)?.pane.visible_time_range()
+    pub fn visible_range(&self, state: &AppState, view_id: &str) -> Option<(u64, u64)> {
+        self.active_slot(state, view_id)?.pane.visible_time_range()
     }
 
-    pub fn at_latest(&self, view_id: &str) -> Option<bool> {
-        Some(self.0.get(view_id)?.pane.at_latest())
+    pub fn at_latest(&self, state: &AppState, view_id: &str) -> Option<bool> {
+        Some(self.active_slot(state, view_id)?.pane.at_latest())
     }
 
-    pub fn can_set_range(&self, view_id: &str, from_ns: u64, to_ns: u64) -> bool {
-        self.0
-            .get(view_id)
-            .is_some_and(|slot| slot.pane.can_set_visible_time_range(from_ns, to_ns))
+    pub fn check_range(
+        &self,
+        state: &AppState,
+        view_id: &str,
+        from_ns: u64,
+        to_ns: u64,
+    ) -> Option<RangeCheck> {
+        Some(
+            self.active_slot(state, view_id)?
+                .pane
+                .check_visible_time_range(from_ns, to_ns),
+        )
     }
 
-    pub fn set_range(&mut self, view_id: &str, from_ns: u64, to_ns: u64) -> bool {
-        self.0
-            .get_mut(view_id)
+    pub fn set_range(&mut self, state: &AppState, view_id: &str, from_ns: u64, to_ns: u64) -> bool {
+        self.active_slot_mut(state, view_id)
             .is_some_and(|slot| slot.pane.set_visible_time_range(from_ns, to_ns))
     }
 
-    pub fn follow_latest(&mut self, view_id: &str) -> bool {
-        let Some(slot) = self.0.get_mut(view_id) else {
+    pub fn follow_latest(&mut self, state: &AppState, view_id: &str) -> bool {
+        let Some(slot) = self.active_slot_mut(state, view_id) else {
             return false;
         };
         slot.pane.follow_latest();

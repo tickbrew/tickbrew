@@ -653,12 +653,12 @@ fn a_killed_server_comes_back_and_an_open_client_recovers_with_no_command_twice(
     });
     let limit = json!({"order_type":"limit","price":"90.00"});
     post_order(addr, ID_A, limit.clone());
-    wait_until("the client to show the first order", || {
+    wait_until("the client to show the first order accepted", || {
         feed.view()
             .orders
             .items
             .iter()
-            .any(|o| o.command_id == ID_A)
+            .any(|o| o.command_id == ID_A && o.state == "accepted")
     });
 
     send_signal(first, "-KILL");
@@ -673,12 +673,12 @@ fn a_killed_server_comes_back_and_an_open_client_recovers_with_no_command_twice(
         feed.view().orders.status == StreamStatus::Current
     });
     post_order(addr, ID_B, limit);
-    wait_until("the client to show the new order", || {
+    wait_until("the client to show the new order accepted", || {
         feed.view()
             .orders
             .items
             .iter()
-            .any(|o| o.command_id == ID_B)
+            .any(|o| o.command_id == ID_B && o.state == "accepted")
     });
     assert_no_command_twice(&sandbox.path("commands.ndjson"), &[ID_A, ID_B]);
     drop(feed);

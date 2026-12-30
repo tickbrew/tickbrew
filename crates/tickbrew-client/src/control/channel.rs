@@ -2,13 +2,14 @@
 //! applies each request, and tells the watches what changed.
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 use tickbrew_client_core::{
-    WorkspaceError,
+    EngineStatus, StreamStatus, WorkspaceError,
     control::{
         AgentGrant, ApplyCheckError, ControlModule, ControlOperation, ControlRight,
         ControlSettings, ControlSettingsFile, RecordEntry, RecordOperation, RecordPath,
@@ -24,11 +25,14 @@ use super::{
     record::Recorder,
     server::{self, Socket},
     session,
-    views::{self, ChartWatchState},
+    views::{self, ChartSnapshot, ChartWatchState, ViewSourceKey},
     window, workspace,
 };
 use crate::{
-    state::{Action, AppState, Author, ConnectionState},
+    adapter::RangeCheck,
+    rules::OrderFilter,
+    state::{Action, AppState, Author, ConnectionState, ReconnectAttempt, WorkspaceStatus},
+    theme::ThemeMode,
     ui::chart::Charts,
 };
 
@@ -41,8 +45,9 @@ pub(crate) trait Host {
     fn charts(&self) -> &Charts;
     fn panic_close_idle(&self) -> bool;
     fn user_dragging_or_resizing(&self) -> bool;
-    /// The function through which the window applies its own actions.
-    fn apply(&mut self, action: Action, author: &Author);
+    /// The function through which the window applies its own actions. Returns `false` if the
+    /// action was refused by the target (for example a chart range rejected by the chart library).
+    fn apply(&mut self, action: Action, author: &Author) -> bool;
 }
 
 enum WatchTarget {
@@ -67,6 +72,346 @@ struct Watch {
     workspace_path: String,
     workspace_generation: u64,
     state: WatchState,
+    seen_version: Option<u64>,
+}
+
+#[derive(PartialEq, Eq)]
+struct WorkspaceSourceKey {
+    generation: u64,
+    revision: u64,
+    path: String,
+}
+
+impl WorkspaceSourceKey {
+    fn capture(state: &AppState) -> Self {
+        Self {
+            generation: state.workspace_generation,
+            revision: state.workspace.revision,
+            path: state.workspace.path.clone(),
+        }
+    }
+}
+
+struct SessionSourceKey {
+    connection: ConnectionState,
+    reconnect_attempt: ReconnectAttempt,
+    gateway_link_lost: bool,
+    engine_link_lost: bool,
+    engine_status: Option<StreamStatus>,
+    engine_value: Option<Arc<EngineStatus>>,
+    selected_account: Option<String>,
+    workspace_path: String,
+    workspace_save: (&'static str, Option<String>),
+}
+
+impl PartialEq for SessionSourceKey {
+    fn eq(&self, other: &Self) -> bool {
+        let engine_eq = match (&self.engine_value, &other.engine_value) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.connection == other.connection
+            && self.reconnect_attempt == other.reconnect_attempt
+            && self.gateway_link_lost == other.gateway_link_lost
+            && self.engine_link_lost == other.engine_link_lost
+            && self.engine_status == other.engine_status
+            && engine_eq
+            && self.selected_account == other.selected_account
+            && self.workspace_path == other.workspace_path
+            && self.workspace_save == other.workspace_save
+    }
+}
+
+impl SessionSourceKey {
+    fn capture(state: &AppState) -> Self {
+        let workspace_save = match &state.workspace_status {
+            WorkspaceStatus::InMemory => ("memory", None),
+            WorkspaceStatus::Clean => ("clean", None),
+            WorkspaceStatus::Dirty { .. } => ("dirty", None),
+            WorkspaceStatus::Saved => ("saved", None),
+            WorkspaceStatus::Conflict(cause) => ("conflict", Some(cause.clone())),
+            WorkspaceStatus::ReadOnlyNewerSchema { schema, supported } => {
+                ("read_only", Some(format!("{schema}/{supported}")))
+            }
+            WorkspaceStatus::MovedAside { reason, .. } => ("moved_aside", Some(reason.clone())),
+            WorkspaceStatus::SaveError(cause) => ("error", Some(cause.clone())),
+        };
+        Self {
+            connection: state.connection.clone(),
+            reconnect_attempt: state.reconnect_attempt.clone(),
+            gateway_link_lost: state.is_gateway_link_lost(),
+            engine_link_lost: state.is_engine_link_lost(),
+            engine_status: state.engine_view.as_ref().map(|e| e.status.clone()),
+            engine_value: state
+                .engine_view
+                .as_ref()
+                .and_then(|e| e.engine.as_ref().map(Arc::clone)),
+            selected_account: state.selected_account.clone(),
+            workspace_path: state.workspace.path.clone(),
+            workspace_save,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct WindowSourceKey {
+    focus: Option<String>,
+    active_tabs: Vec<String>,
+    active_link_group: Option<String>,
+    theme: ThemeMode,
+    interval: String,
+    order_filter: OrderFilter,
+    show_closed: bool,
+    restart_notice: bool,
+    symbol_search_open: bool,
+    connect_form_open: bool,
+}
+
+impl WindowSourceKey {
+    fn capture(state: &AppState) -> Self {
+        Self {
+            focus: state.active_view_id.clone(),
+            active_tabs: state.active_tabs.clone(),
+            active_link_group: state.active_link_group.clone(),
+            theme: state.theme_mode,
+            interval: state.interval.clone(),
+            order_filter: state.order_filter,
+            show_closed: state.show_closed_positions,
+            restart_notice: state.visible_restart_loss().is_some(),
+            symbol_search_open: state.symbol_search.is_some(),
+            connect_form_open: state.show_connect_form,
+        }
+    }
+}
+
+enum CachedClientView {
+    Chart(ChartSnapshot),
+    Value(Value),
+}
+
+struct CachedEntry<K, V> {
+    checked_frame: u64,
+    version: u64,
+    key: K,
+    value: V,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PublishBuildCounts {
+    session: usize,
+    window: usize,
+    workspace: usize,
+    workspace_view: usize,
+    client_view: usize,
+}
+
+#[derive(Default)]
+struct PublishCache {
+    frame: u64,
+    next_version: u64,
+    session: Option<CachedEntry<SessionSourceKey, Value>>,
+    window: Option<CachedEntry<WindowSourceKey, Value>>,
+    workspace: Option<CachedEntry<WorkspaceSourceKey, Value>>,
+    workspace_views: HashMap<String, CachedEntry<WorkspaceSourceKey, Option<(Value, Value)>>>,
+    client_views:
+        HashMap<(String, ControlModule), CachedEntry<ViewSourceKey, Option<CachedClientView>>>,
+    #[cfg(test)]
+    builds: PublishBuildCounts,
+}
+
+impl PublishCache {
+    fn bump_version(&mut self) -> u64 {
+        self.next_version = self.next_version.wrapping_add(1).max(1);
+        self.next_version
+    }
+
+    fn session(&mut self, state: &AppState) -> (u64, &Value) {
+        let frame = self.frame;
+        let unchanged = self.session.as_mut().is_some_and(|entry| {
+            if entry.checked_frame == frame {
+                return true;
+            }
+            let key = SessionSourceKey::capture(state);
+            if entry.key == key {
+                entry.checked_frame = frame;
+                true
+            } else {
+                false
+            }
+        });
+        if !unchanged {
+            let key = SessionSourceKey::capture(state);
+            let value = session::state_of(state);
+            let version = self.bump_version();
+            #[cfg(test)]
+            {
+                self.builds.session += 1;
+            }
+            self.session = Some(CachedEntry {
+                checked_frame: frame,
+                version,
+                key,
+                value,
+            });
+        }
+        let entry = self.session.as_ref().expect("populated");
+        (entry.version, &entry.value)
+    }
+
+    fn window(&mut self, state: &AppState) -> (u64, &Value) {
+        let frame = self.frame;
+        let unchanged = self.window.as_mut().is_some_and(|entry| {
+            if entry.checked_frame == frame {
+                return true;
+            }
+            let key = WindowSourceKey::capture(state);
+            if entry.key == key {
+                entry.checked_frame = frame;
+                true
+            } else {
+                false
+            }
+        });
+        if !unchanged {
+            let key = WindowSourceKey::capture(state);
+            let value = window::state_of(state);
+            let version = self.bump_version();
+            #[cfg(test)]
+            {
+                self.builds.window += 1;
+            }
+            self.window = Some(CachedEntry {
+                checked_frame: frame,
+                version,
+                key,
+                value,
+            });
+        }
+        let entry = self.window.as_ref().expect("populated");
+        (entry.version, &entry.value)
+    }
+
+    fn workspace(&mut self, state: &AppState) -> (u64, &Value) {
+        let frame = self.frame;
+        let unchanged = self.workspace.as_mut().is_some_and(|entry| {
+            if entry.checked_frame == frame {
+                return true;
+            }
+            let key = WorkspaceSourceKey::capture(state);
+            if entry.key == key {
+                entry.checked_frame = frame;
+                true
+            } else {
+                false
+            }
+        });
+        if !unchanged {
+            let key = WorkspaceSourceKey::capture(state);
+            let value = workspace::document_of(state);
+            let version = self.bump_version();
+            #[cfg(test)]
+            {
+                self.builds.workspace += 1;
+            }
+            self.workspace = Some(CachedEntry {
+                checked_frame: frame,
+                version,
+                key,
+                value,
+            });
+        }
+        let entry = self.workspace.as_ref().expect("populated");
+        (entry.version, &entry.value)
+    }
+
+    fn workspace_view(
+        &mut self,
+        state: &AppState,
+        view_id: &str,
+    ) -> (u64, Option<&(Value, Value)>) {
+        let frame = self.frame;
+        let unchanged = self.workspace_views.get_mut(view_id).is_some_and(|entry| {
+            if entry.checked_frame == frame {
+                return true;
+            }
+            let key = WorkspaceSourceKey::capture(state);
+            if entry.key == key {
+                entry.checked_frame = frame;
+                true
+            } else {
+                false
+            }
+        });
+        if !unchanged {
+            let key = WorkspaceSourceKey::capture(state);
+            let value = workspace::view_of(state, view_id);
+            let version = self.bump_version();
+            #[cfg(test)]
+            {
+                self.builds.workspace_view += 1;
+            }
+            self.workspace_views.insert(
+                view_id.to_owned(),
+                CachedEntry {
+                    checked_frame: frame,
+                    version,
+                    key,
+                    value,
+                },
+            );
+        }
+        let entry = self.workspace_views.get(view_id).expect("populated");
+        (entry.version, entry.value.as_ref())
+    }
+
+    fn client_view(
+        &mut self,
+        state: &AppState,
+        charts: &Charts,
+        view_id: &str,
+        module: ControlModule,
+    ) -> (u64, Option<&CachedClientView>) {
+        let frame = self.frame;
+        let map_key = (view_id.to_owned(), module);
+        let unchanged = self.client_views.get_mut(&map_key).is_some_and(|entry| {
+            if entry.checked_frame == frame {
+                return true;
+            }
+            let key = ViewSourceKey::capture(state, charts, view_id, module);
+            if entry.key == key {
+                entry.checked_frame = frame;
+                true
+            } else {
+                false
+            }
+        });
+        if !unchanged {
+            let key = ViewSourceKey::capture(state, charts, view_id, module);
+            let value = if module == ControlModule::Chart {
+                views::chart_snapshot(state, charts, view_id).map(CachedClientView::Chart)
+            } else {
+                views::read_view(state, charts, view_id).map(CachedClientView::Value)
+            };
+            let version = self.bump_version();
+            #[cfg(test)]
+            {
+                self.builds.client_view += 1;
+            }
+            self.client_views.insert(
+                map_key.clone(),
+                CachedEntry {
+                    checked_frame: frame,
+                    version,
+                    key,
+                    value,
+                },
+            );
+        }
+        let entry = self.client_views.get(&map_key).expect("populated");
+        (entry.version, entry.value.as_ref())
+    }
 }
 
 pub(crate) struct Channel {
@@ -76,6 +421,7 @@ pub(crate) struct Channel {
     /// The settings as last read, or why they could not be.
     settings: Result<SettingsSnapshot, String>,
     watches: Vec<Watch>,
+    cache: PublishCache,
     clx: bool,
 }
 
@@ -138,7 +484,7 @@ fn grant<'a>(
 }
 
 /// Why `action` cannot be applied to the window as it is now.
-fn static_action_refusal(host: &dyn Host, action: &Action) -> Option<Refusal> {
+fn static_action_refusal(host: &dyn Host, grant: &AgentGrant, action: &Action) -> Option<Refusal> {
     let state = host.state();
     match action {
         Action::SelectAccount(_) | Action::RetryConnect if !host.panic_close_idle() => Some(
@@ -181,10 +527,14 @@ fn static_action_refusal(host: &dyn Host, action: &Action) -> Option<Refusal> {
                 .iter()
                 .any(|v| v.id == *view_id)
             {
-                Some(Refusal::new(
-                    RecordResult::Conflict,
-                    "the workspace has no such view",
-                ))
+                if grant.has(ControlModule::Workspace, ControlRight::Read) {
+                    Some(Refusal::new(
+                        RecordResult::Conflict,
+                        "the workspace has no such view",
+                    ))
+                } else {
+                    Some(Refusal::FORBIDDEN)
+                }
             } else {
                 None
             }
@@ -197,10 +547,14 @@ fn static_action_refusal(host: &dyn Host, action: &Action) -> Option<Refusal> {
                 .iter()
                 .any(|g| g.id == *group_id)
             {
-                Some(Refusal::new(
-                    RecordResult::Conflict,
-                    "the workspace has no such link group",
-                ))
+                if grant.has(ControlModule::Workspace, ControlRight::Read) {
+                    Some(Refusal::new(
+                        RecordResult::Conflict,
+                        "the workspace has no such link group",
+                    ))
+                } else {
+                    Some(Refusal::FORBIDDEN)
+                }
             } else {
                 None
             }
@@ -213,22 +567,22 @@ fn static_action_refusal(host: &dyn Host, action: &Action) -> Option<Refusal> {
             view_id,
             from_ns,
             to_ns,
-        } => {
-            if !host.charts().has_bars(view_id) {
-                Some(Refusal::new(
-                    RecordResult::Conflict,
-                    "the chart has no bars",
-                ))
-            } else if !host.charts().can_set_range(view_id, *from_ns, *to_ns) {
-                Some(Refusal::new(
-                    RecordResult::Invalid,
-                    "the range is outside the chart's bars",
-                ))
-            } else {
-                None
-            }
-        }
-        Action::ChartFollowLatest { view_id } if !host.charts().has_bars(view_id) => Some(
+        } => match host.charts().check_range(state, view_id, *from_ns, *to_ns) {
+            None => Some(Refusal::new(
+                RecordResult::Conflict,
+                "the chart has no bars",
+            )),
+            Some(RangeCheck::NoWidth) => Some(Refusal::new(
+                RecordResult::Conflict,
+                "the chart has no width",
+            )),
+            Some(RangeCheck::Invalid) => Some(Refusal::new(
+                RecordResult::Invalid,
+                "the range is outside the chart's bars",
+            )),
+            Some(RangeCheck::Ok) => None,
+        },
+        Action::ChartFollowLatest { view_id } if !host.charts().has_bars(state, view_id) => Some(
             Refusal::new(RecordResult::Conflict, "the chart has no bars"),
         ),
         _ => None,
@@ -271,6 +625,7 @@ impl Channel {
             socket,
             settings,
             watches: Vec::new(),
+            cache: PublishCache::default(),
             clx: options.clx,
         })
     }
@@ -400,7 +755,7 @@ impl Channel {
                 }
                 match request.verb {
                     Verb::Exec => {
-                        self.exec_static(&conn, &request, &target, operation, rights, host)
+                        self.exec_static(&conn, &request, &grant, &target, operation, host)
                     }
                     _ if !request.body.is_empty() => {
                         self.shared.turn_down_with(
@@ -479,6 +834,7 @@ impl Channel {
             workspace_path: state.workspace.path.clone(),
             workspace_generation: state.workspace_generation,
             state: watch_state,
+            seen_version: None,
         });
     }
 
@@ -486,11 +842,12 @@ impl Channel {
         &mut self,
         conn: &Conn,
         request: &Request,
+        grant: &AgentGrant,
         target: &Target,
         operation: ControlOperation,
-        rights: Vec<RequiredRight>,
         host: &mut dyn Host,
     ) -> bool {
+        let rights = required_rights(operation);
         let record_op: RecordOperation = operation.into();
         let action = match request.action(target, operation) {
             None => {
@@ -508,7 +865,7 @@ impl Channel {
             }
             Some(action) => action,
         };
-        if let Some(refusal) = static_action_refusal(host, &action) {
+        if let Some(refusal) = static_action_refusal(host, grant, &action) {
             self.shared
                 .turn_down_with(conn, request, record_op, rights, refusal);
             return false;
@@ -532,7 +889,23 @@ impl Channel {
             );
             return false;
         };
-        host.apply(action, &Author::Agent(conn.agent.clone()));
+        if !host.apply(action, &Author::Agent(conn.agent.clone())) {
+            let refusal = Refusal::new(
+                RecordResult::Invalid,
+                "the chart refused the requested range",
+            );
+            outcome.write(RecordEntry::outcome(
+                RecordEntry::now_ns(),
+                std::process::id(),
+                conn.agent.clone(),
+                path,
+                record_op,
+                rights,
+                refusal.result,
+            ));
+            conn.refuse(request.id, refusal);
+            return false;
+        }
         outcome.write(RecordEntry::outcome(
             RecordEntry::now_ns(),
             std::process::id(),
@@ -702,11 +1075,16 @@ impl Channel {
     }
 
     /// Sends each watch what changed, if its agent may still read it.
+    /// Each unique target is built at most once per frame across all watches, and skipped when
+    /// its cheap source fingerprint (shared `Arc`s, workspace revision/generation, stream statuses)
+    /// has not changed since the previous frame.
     pub(crate) fn publish(&mut self, state: &AppState, charts: &Charts) {
         self.refresh();
         let backlog = self.shared.limits.watch_backlog;
         let settings = &self.settings;
         let shared = &self.shared;
+        let cache = &mut self.cache;
+        cache.frame = cache.frame.wrapping_add(1).max(1);
         let open = locked(&shared.connections).clone();
         self.watches.retain_mut(|watch| {
             if !open.iter().any(|conn| Arc::ptr_eq(conn, &watch.conn)) {
@@ -755,57 +1133,94 @@ impl Channel {
 
             let next_event = match (&watch.target, &mut watch.state) {
                 (WatchTarget::Session, WatchState::Value(last)) => {
-                    let next = session::state_of(state);
-                    if last.as_ref() == Some(&next) {
+                    let (version, next) = cache.session(state);
+                    if watch.seen_version == Some(version) {
                         None
                     } else {
-                        *last = Some(next.clone());
-                        Some(next)
+                        watch.seen_version = Some(version);
+                        if last.as_ref() == Some(next) {
+                            None
+                        } else {
+                            *last = Some(next.clone());
+                            Some(next.clone())
+                        }
                     }
                 }
                 (WatchTarget::Window, WatchState::Value(last)) => {
-                    let next = window::state_of(state);
-                    if last.as_ref() == Some(&next) {
+                    let (version, next) = cache.window(state);
+                    if watch.seen_version == Some(version) {
                         None
                     } else {
-                        *last = Some(next.clone());
-                        Some(next)
+                        watch.seen_version = Some(version);
+                        if last.as_ref() == Some(next) {
+                            None
+                        } else {
+                            *last = Some(next.clone());
+                            Some(next.clone())
+                        }
                     }
                 }
                 (WatchTarget::Workspace, WatchState::Value(last)) => {
-                    let next = workspace::document_of(state);
-                    if last.as_ref() == Some(&next) {
+                    let (version, next) = cache.workspace(state);
+                    if watch.seen_version == Some(version) {
                         None
                     } else {
-                        *last = Some(next.clone());
-                        Some(next)
+                        watch.seen_version = Some(version);
+                        if last.as_ref() == Some(next) {
+                            None
+                        } else {
+                            *last = Some(next.clone());
+                            Some(next.clone())
+                        }
                     }
                 }
                 (WatchTarget::WorkspaceView(view_id), WatchState::WorkspaceView { last_key }) => {
-                    let Some((payload, key)) = workspace::view_of(state, view_id) else {
+                    let (version, entry) = cache.workspace_view(state, view_id);
+                    let Some((payload, key)) = entry else {
                         watch.conn.end_watch(watch.id, "view_removed");
                         return false;
                     };
-                    if last_key.as_ref() == Some(&key) {
+                    if watch.seen_version == Some(version) {
                         None
                     } else {
-                        *last_key = Some(key);
-                        Some(payload)
+                        watch.seen_version = Some(version);
+                        if last_key.as_ref() == Some(key) {
+                            None
+                        } else {
+                            *last_key = Some(key.clone());
+                            Some(payload.clone())
+                        }
                     }
                 }
-                (WatchTarget::ClientView { id, .. }, WatchState::Chart(chart_state)) => {
-                    chart_state.next_event(state, charts, id)
-                }
-                (WatchTarget::ClientView { id, .. }, WatchState::Value(last)) => {
-                    let Some(next) = views::read_view(state, charts, id) else {
+                (WatchTarget::ClientView { id, module }, WatchState::Chart(chart_state)) => {
+                    let (version, entry) = cache.client_view(state, charts, id, *module);
+                    let Some(CachedClientView::Chart(snapshot)) = entry else {
                         watch.conn.end_watch(watch.id, "view_removed");
                         return false;
                     };
-                    if last.as_ref() == Some(&next) {
+                    if watch.seen_version == Some(version) {
                         None
                     } else {
-                        *last = Some(next.clone());
-                        Some(next)
+                        watch.seen_version = Some(version);
+                        chart_state.next_event_from_snapshot(snapshot)
+                    }
+                }
+                (WatchTarget::ClientView { id, module }, WatchState::Value(last)) => {
+                    let (version, entry) = cache.client_view(state, charts, id, *module);
+                    let Some(CachedClientView::Value(next)) = entry else {
+                        watch.conn.end_watch(watch.id, "view_removed");
+                        return false;
+                    };
+                    if watch.seen_version == Some(version) {
+                        None
+                    } else {
+                        watch.seen_version = Some(version);
+                        if last.as_ref() == Some(next) {
+                            None
+                        } else {
+                            *last = Some(next.clone());
+                            Some(next.clone())
+                        }
                     }
                 }
                 _ => None,
@@ -815,6 +1230,39 @@ impl Channel {
                 return true;
             };
             watch.conn.event(watch.id, &event, backlog)
+        });
+
+        // Drop cached entries for targets that no longer have any active watch.
+        if !self
+            .watches
+            .iter()
+            .any(|w| matches!(w.target, WatchTarget::Session))
+        {
+            self.cache.session = None;
+        }
+        if !self
+            .watches
+            .iter()
+            .any(|w| matches!(w.target, WatchTarget::Window))
+        {
+            self.cache.window = None;
+        }
+        if !self
+            .watches
+            .iter()
+            .any(|w| matches!(w.target, WatchTarget::Workspace))
+        {
+            self.cache.workspace = None;
+        }
+        self.cache.workspace_views.retain(|id, _| {
+            self.watches
+                .iter()
+                .any(|w| matches!(&w.target, WatchTarget::WorkspaceView(wid) if wid == id))
+        });
+        self.cache.client_views.retain(|(id, module), _| {
+            self.watches.iter().any(|w| {
+                matches!(&w.target, WatchTarget::ClientView { id: wid, module: m } if wid == id && m == module)
+            })
         });
     }
 }
@@ -873,9 +1321,10 @@ mod tests {
             false
         }
 
-        fn apply(&mut self, action: Action, author: &Author) {
+        fn apply(&mut self, action: Action, author: &Author) -> bool {
             self.applied += 1;
             self.state.dispatch_as(action, author, Instant::now());
+            true
         }
     }
 
@@ -1075,5 +1524,129 @@ mod tests {
         assert!(conn.admit(1, false).is_err(), "its last line still waits");
         assert_eq!(line(&conn), json!({"id": 1, "closed": "lagged"}));
         conn.admit(1, false).unwrap();
+    }
+
+    #[test]
+    fn publish_builds_each_target_once_per_frame_skips_unchanged_and_checks_rights_per_watch() {
+        let mut rig = rig();
+        // Add a second agent with workspace:r so we can revoke one while keeping the other.
+        let other_name = AgentName::parse("other").unwrap();
+        settings(rig.dir.path()).add_agent(&other_name).unwrap();
+        settings(rig.dir.path())
+            .set_module_rights(
+                &other_name,
+                ControlModule::Workspace,
+                ControlRights::parse("r--").unwrap(),
+            )
+            .unwrap();
+        settings(rig.dir.path())
+            .set_module_rights(
+                &other_name,
+                ControlModule::Positions,
+                ControlRights::parse("r--").unwrap(),
+            )
+            .unwrap();
+        settings(rig.dir.path())
+            .set_module_rights(
+                &AgentName::parse("helper").unwrap(),
+                ControlModule::Positions,
+                ControlRights::parse("r--").unwrap(),
+            )
+            .unwrap();
+
+        let loaded = match settings(rig.dir.path()).load().unwrap().load {
+            SettingsLoad::Loaded(s) => s,
+            _ => panic!("valid settings"),
+        };
+        let helper_conn = rig.let_in();
+        let other_conn = Arc::new(Conn::new(
+            other_name.clone(),
+            loaded.agent_token_digest(&other_name).unwrap().clone(),
+        ));
+        rig.register(&helper_conn);
+        rig.register(&other_conn);
+
+        let pos_id = rig
+            .window
+            .state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "positions")
+            .unwrap()
+            .id
+            .clone();
+
+        // Three watches on Workspace, two on Positions, two on Window, two on Session.
+        for (conn, id) in [(&helper_conn, 1), (&helper_conn, 2), (&other_conn, 1)] {
+            conn.admit(id, true).unwrap();
+            rig.channel.add_watch(
+                Arc::clone(conn),
+                id,
+                Target::Workspace,
+                ControlOperation::ReadWorkspace,
+                &rig.window.state,
+            );
+        }
+        for (conn, id) in [(&helper_conn, 3), (&other_conn, 2)] {
+            conn.admit(id, true).unwrap();
+            rig.channel.add_watch(
+                Arc::clone(conn),
+                id,
+                Target::ClientView {
+                    id: pos_id.clone(),
+                    module: ControlModule::Positions,
+                },
+                ControlOperation::ReadView(ControlModule::Positions),
+                &rig.window.state,
+            );
+        }
+        for (conn, id) in [(&helper_conn, 4), (&other_conn, 3)] {
+            conn.admit(id, true).unwrap();
+            rig.channel.add_watch(
+                Arc::clone(conn),
+                id,
+                Target::Window,
+                ControlOperation::ReadWindow,
+                &rig.window.state,
+            );
+        }
+
+        // Frame 1: each target is built ONCE, even with multiple watches!
+        rig.channel.publish(&rig.window.state, &rig.window.charts);
+        assert_eq!(rig.channel.cache.builds.workspace, 1);
+        assert_eq!(rig.channel.cache.builds.client_view, 1);
+        assert_eq!(rig.channel.cache.builds.window, 1);
+        for _ in 0..4 {
+            assert!(line(&helper_conn).get("event").is_some());
+        }
+        for _ in 0..3 {
+            assert!(line(&other_conn).get("event").is_some());
+        }
+
+        // Frame 2 & 3 with NO source changes: ZERO additional builds!
+        rig.channel.publish(&rig.window.state, &rig.window.charts);
+        rig.channel.publish(&rig.window.state, &rig.window.charts);
+        assert_eq!(rig.channel.cache.builds.workspace, 1);
+        assert_eq!(rig.channel.cache.builds.client_view, 1);
+        assert_eq!(rig.channel.cache.builds.window, 1);
+
+        // Revoke `other`'s workspace right: `other`'s workspace and window watches close with
+        // `grant_revoked`, while `helper`'s watches stay open and still see changes!
+        settings(rig.dir.path())
+            .set_module_rights(&other_name, ControlModule::Workspace, ControlRights::NONE)
+            .unwrap();
+        rig.window.state.workspace.revision += 1;
+        rig.channel.publish(&rig.window.state, &rig.window.charts);
+        assert_eq!(rig.channel.cache.builds.workspace, 2);
+        assert_eq!(rig.channel.cache.builds.client_view, 1);
+        assert_eq!(rig.channel.cache.builds.window, 1);
+        let closed_1 = line(&other_conn);
+        let closed_2 = line(&other_conn);
+        assert_eq!(closed_1["closed"], "grant_revoked");
+        assert_eq!(closed_2["closed"], "grant_revoked");
+        assert!(line(&helper_conn).get("event").is_some());
+        assert!(line(&helper_conn).get("event").is_some());
     }
 }

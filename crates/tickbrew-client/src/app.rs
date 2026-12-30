@@ -64,8 +64,8 @@ impl Host for Window<'_> {
         self.app.user_dragging_or_resizing
     }
 
-    fn apply(&mut self, action: Action, author: &Author) {
-        self.app.apply_action(action, author, Some(self.ctx));
+    fn apply(&mut self, action: Action, author: &Author) -> bool {
+        self.app.apply_action(action, author, Some(self.ctx))
     }
 }
 
@@ -176,10 +176,15 @@ impl TickBrewApp {
     }
 
     pub fn dispatch(&mut self, action: Action) {
-        self.apply_action(action, &Author::User, None);
+        let _ = self.apply_action(action, &Author::User, None);
     }
 
-    fn apply_action(&mut self, action: Action, author: &Author, ctx: Option<&egui::Context>) {
+    fn apply_action(
+        &mut self,
+        action: Action,
+        author: &Author,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
         let now = Instant::now();
         let outcome = self.state.dispatch_as(action, author, now);
         if outcome.feeds_reset {
@@ -205,24 +210,24 @@ impl TickBrewApp {
         } else if let Some(view_id) = outcome.focus_view.as_deref() {
             activate_view_tab(&mut self.tree, view_id);
         }
+        let mut applied = true;
         if let Some(chart_range) = outcome.chart_range {
             self.charts.sync_from_state(&self.state, &self.theme);
-            match chart_range {
+            applied = match chart_range {
                 ChartRangeAction::SetRange {
                     view_id,
                     from_ns,
                     to_ns,
-                } => {
-                    self.charts.set_range(&view_id, from_ns, to_ns);
-                }
+                } => self.charts.set_range(&self.state, &view_id, from_ns, to_ns),
                 ChartRangeAction::FollowLatest { view_id } => {
-                    self.charts.follow_latest(&view_id);
+                    self.charts.follow_latest(&self.state, &view_id)
                 }
-            }
+            };
         }
         if let Some(req) = outcome.connect_request {
             self.start_connect(req, ctx);
         }
+        applied
     }
 
     fn start_connect(&mut self, req: ConnectRequest, ctx: Option<&egui::Context>) {
@@ -384,13 +389,12 @@ impl TickBrewApp {
             }
         }
 
-        // If the window is hidden or unfocused, no drag/resize from an earlier drawn frame can
-        // remain active forever: once a logic pass ran without a following draw pass, clear it.
-        let hidden_or_unfocused = ctx
-            .input(|i| i.viewport().minimized == Some(true) || i.viewport().focused == Some(false));
-        if hidden_or_unfocused || self.logic_frames_without_draw >= 1 {
+        // Expire an active drag/resize guard when the window is minimized or a logic pass ran
+        // without a following draw pass; never clear `pending_resize_commit` here and never expire
+        // for lack of focus alone, because a visible unfocused window can still be in a drag.
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if minimized || self.logic_frames_without_draw >= 1 {
             self.user_dragging_or_resizing = false;
-            self.pending_resize_commit = false;
         }
         self.logic_frames_without_draw = self.logic_frames_without_draw.saturating_add(1);
 

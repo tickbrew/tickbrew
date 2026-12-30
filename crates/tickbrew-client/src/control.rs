@@ -122,7 +122,7 @@ mod unsupported {
         fn charts(&self) -> &Charts;
         fn panic_close_idle(&self) -> bool;
         fn user_dragging_or_resizing(&self) -> bool;
-        fn apply(&mut self, action: Action, author: &Author);
+        fn apply(&mut self, action: Action, author: &Author) -> bool;
     }
 
     pub(crate) enum Channel {}

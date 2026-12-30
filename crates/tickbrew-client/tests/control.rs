@@ -3190,3 +3190,875 @@ fn conflicts_drag_resize_read_only_panic_close_and_recovery() {
         .is_some()
     );
 }
+
+#[test]
+fn chart_keeps_visible_range_across_disconnect_and_does_not_serve_stale_pane_while_empty() {
+    let mut rig = Rig::new();
+    populate_sim1_live_data(&mut rig.app, 60);
+    let chart_id = view_id_of(&rig.app, "chart");
+    let chart_path = format!("client:/views/{chart_id}");
+    let tok = rig.dirs.agent("chart", &[("chart", "rw-")]);
+    let mut agent = rig.hello(&tok);
+
+    let eur = format!("{CANON_ACC_1}/instruments/cfd/EURUSD");
+    let saved_bars = rig.app.state().live_data.bars[&eur].clone();
+    let first = saved_bars.bars[0].start_ns;
+    let step = 60_000_000_000_u64;
+
+    // Zoom/scroll to a historical slice.
+    assert!(
+        rig.ask(
+            &mut agent,
+            1,
+            "exec",
+            &chart_path,
+            json!({"op": "set_range", "from": first + 5 * step, "to": first + 20 * step})
+        )
+        .get("ok")
+        .is_some()
+    );
+    let before = rig.ask(&mut agent, 2, "read", &chart_path, json!({}))["ok"].clone();
+    let range_before = before["visible_range"].clone();
+    assert_eq!(before["following_latest"], false);
+    assert!(range_before.is_object(), "{before}");
+
+    // Lose connection / bars momentarily (both empty bars and missing selected account).
+    let saved_account = rig.app.state().selected_account.clone();
+    let saved_live = rig.app.state().live_data.clone();
+    rig.app.state_mut().selected_account = None;
+    rig.app.state_mut().set_live_data(LiveData::default());
+
+    // While bars are absent: read must NOT serve the kept pane's range, and range ops are conflict.
+    let while_empty = rig.ask(&mut agent, 3, "read", &chart_path, json!({}))["ok"].clone();
+    assert!(while_empty["bars"].is_null(), "{while_empty}");
+    assert!(while_empty["visible_range"].is_null(), "{while_empty}");
+    assert!(while_empty["following_latest"].is_null(), "{while_empty}");
+    assert_eq!(
+        code(&rig.ask(
+            &mut agent,
+            4,
+            "exec",
+            &chart_path,
+            json!({"op": "set_range", "from": first + 5 * step, "to": first + 20 * step})
+        )),
+        "conflict"
+    );
+    assert_eq!(
+        code(&rig.ask(
+            &mut agent,
+            5,
+            "exec",
+            &chart_path,
+            json!({"op": "follow_latest"})
+        )),
+        "conflict"
+    );
+
+    // Recover connection with the same instrument and interval: visible range must be preserved!
+    rig.app.state_mut().selected_account = saved_account;
+    rig.app.state_mut().set_live_data(saved_live);
+
+    let after = rig.ask(&mut agent, 6, "read", &chart_path, json!({}))["ok"].clone();
+    assert_eq!(after["following_latest"], false, "{after}");
+    assert_eq!(
+        after["visible_range"], range_before,
+        "reconnection lost the chart's visible range"
+    );
+}
+
+#[test]
+fn unfocused_window_keeps_drag_conflict_and_saves_resize_on_release() {
+    let mut rig = Rig::new();
+    let ws_path = rig.app.state().workspace.path.clone();
+    let chart_id = view_id_of(&rig.app, "chart");
+    let watchlist_id = view_id_of(&rig.app, "watchlist");
+    let tok = rig.dirs.agent("all", ALL_RIGHTS);
+    let mut agent = rig.hello(&tok);
+
+    let mut harness = window(rig.app);
+    harness.run();
+
+    let arrangement_before = harness.state().state().workspace.layout.windows[0]
+        .arrangement
+        .clone();
+
+    let chart_rect = harness
+        .state()
+        .tree()
+        .tiles
+        .iter()
+        .find_map(|(&tid, tile)| match tile {
+            egui_tiles::Tile::Pane(id) if id == &chart_id => harness.state().tree().tiles.rect(tid),
+            _ => None,
+        })
+        .unwrap();
+    let wl_rect = harness
+        .state()
+        .tree()
+        .tiles
+        .iter()
+        .find_map(|(&tid, tile)| match tile {
+            egui_tiles::Tile::Pane(id) if id == &watchlist_id => {
+                harness.state().tree().tiles.rect(tid)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let border = egui::pos2(
+        (chart_rect.right() + wl_rect.left()) * 0.5,
+        chart_rect.center().y,
+    );
+
+    // Begin resizing the border.
+    harness.hover_at(border);
+    harness.step();
+    harness.drag_at(border);
+    harness.step();
+    let target = egui::pos2(border.x - 60.0, border.y);
+    harness.hover_at(target);
+    harness.step();
+
+    // Window loses focus (still visible, not minimized) while pointer is still held!
+    harness
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .focused = Some(false);
+    harness.step();
+
+    // An apply during a drag without focus must STILL be conflict.
+    agent.send(
+        1,
+        "exec",
+        &ws_path,
+        json!({"op": "apply", "ops": [{"op": "set_link_group", "id": "R", "color": "#fff"}]}),
+    );
+    let during_unfocused_drag = loop {
+        if let Some(i) = rig.lines.iter().position(|(aid, _)| *aid == agent.id) {
+            let (_, line) = rig.lines.remove(i).unwrap();
+            break serde_json::from_str::<Value>(&line.unwrap()).unwrap();
+        }
+        harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(false);
+        harness.step();
+        match rig.events.recv_timeout(PATIENCE).expect("nothing happened") {
+            Event::Wake => {}
+            Event::Line(aid, line) => rig.lines.push_back((aid, Some(line))),
+            Event::Closed(aid) => rig.lines.push_back((aid, None)),
+        }
+    };
+    assert_eq!(
+        code(&during_unfocused_drag),
+        "conflict",
+        "apply during drag without focus was not conflict: {during_unfocused_drag}"
+    );
+
+    // Now release the pointer while unfocused: the resize must be committed to the workspace!
+    harness
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .focused = Some(false);
+    harness.drop_at(target);
+    harness.run();
+
+    let arrangement_after = harness.state().state().workspace.layout.windows[0]
+        .arrangement
+        .clone();
+    assert_ne!(
+        arrangement_after, arrangement_before,
+        "resize released after focus loss was lost instead of saved"
+    );
+}
+
+#[test]
+fn chart_set_range_matches_library_limits_on_gaps_and_session_gaps() {
+    let mut rig = Rig::new();
+    populate_sim1_live_data(&mut rig.app, 58);
+    let chart_id = view_id_of(&rig.app, "chart");
+    let chart_path = format!("client:/views/{chart_id}");
+    let tok = rig.dirs.agent("chart", &[("chart", "rw-")]);
+    let mut agent = rig.hello(&tok);
+
+    let eur = format!("{CANON_ACC_1}/instruments/cfd/EURUSD");
+    let step = 60_000_000_000_u64;
+    let mut bars: Vec<Bar> = (*rig.app.state().live_data.bars[&eur].bars).clone();
+    let prev = bars.last().unwrap().clone();
+    // Bar 58 after a 7-day gap, bar 59 after a 10-minute session gap.
+    let gap_7d = 7 * 86_400 * 1_000_000_000_u64;
+    let gap_10m = 10 * step;
+    bars.push(Bar {
+        start_ns: prev.start_ns + gap_7d,
+        ..prev.clone()
+    });
+    let bar58_ns = prev.start_ns + gap_7d;
+    let last_ns = bar58_ns + gap_10m;
+    bars.push(Bar {
+        start_ns: last_ns,
+        ..prev.clone()
+    });
+    rig.app.state_mut().live_data.bars.insert(
+        eur.clone(),
+        BarsView {
+            interval_ns: step,
+            price_side: "bid",
+            since_ns: Some(bars[0].start_ns),
+            bars: Arc::new(bars.clone()),
+            late: 0,
+            unreadable: 0,
+        },
+    );
+
+    let before = rig.ask(&mut agent, 1, "read", &chart_path, json!({}))["ok"].clone();
+    let range_before = before["visible_range"].clone();
+
+    // 1. Inside one gap between bars where both endpoints map to the same index in egui-charts:
+    //    must be refused as invalid, never ok.
+    let gap_ans = rig.ask(
+        &mut agent,
+        2,
+        "exec",
+        &chart_path,
+        json!({"op": "set_range", "from": prev.start_ns + 1, "to": prev.start_ns + 2}),
+    );
+    assert_eq!(
+        code(&gap_ans),
+        "invalid",
+        "gap range must be invalid: {gap_ans}"
+    );
+    assert_eq!(
+        rig.ask(&mut agent, 3, "read", &chart_path, json!({}))["ok"]["visible_range"],
+        range_before
+    );
+
+    // 2. Begins after the last bar and a 10-minute session gap (2m after last bar, which is
+    //    < 10m last_step but >= base_idx + 1 in the 1m timeframe): must be invalid, never ok.
+    let after_gap_ans = rig.ask(
+        &mut agent,
+        4,
+        "exec",
+        &chart_path,
+        json!({"op": "set_range", "from": last_ns + 2 * step, "to": last_ns + 5 * step}),
+    );
+    assert_eq!(
+        code(&after_gap_ans),
+        "invalid",
+        "range past last bar + session gap must be invalid: {after_gap_ans}"
+    );
+    assert_eq!(
+        rig.ask(&mut agent, 5, "read", &chart_path, json!({}))["ok"]["visible_range"],
+        range_before
+    );
+
+    // 3. Valid range moves the chart and returns ok.
+    let valid_ans = rig.ask(
+        &mut agent,
+        6,
+        "exec",
+        &chart_path,
+        json!({"op": "set_range", "from": bars[5].start_ns, "to": bars[20].start_ns}),
+    );
+    assert!(valid_ans.get("ok").is_some(), "{valid_ans}");
+    let after_valid = rig.ask(&mut agent, 7, "read", &chart_path, json!({}))["ok"].clone();
+    assert_eq!(after_valid["following_latest"], false);
+    assert_ne!(after_valid["visible_range"], range_before);
+}
+
+#[test]
+fn orders_status_is_current_only_when_both_streams_are_and_uses_worst_stream() {
+    let mut rig = Rig::new();
+    let orders_id = view_id_of(&rig.app, "orders");
+    let orders_path = format!("client:/views/{orders_id}");
+    let tok = rig.dirs.agent("ord", &[("orders", "r--")]);
+    let mut agent = rig.hello(&tok);
+
+    rig.app.state_mut().accounts = vec![account(CANON_ACC_1)];
+    rig.app.state_mut().selected_account = Some(CANON_ACC_1.to_owned());
+
+    // Case 1: orders stream is current with 1 row, external_orders is still Loading -> NOT current!
+    let mut store = AccountStore::new(CANON_ACC_1);
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "orders": [{
+                "command_id": "O-1",
+                "path": CANON_ACC_1,
+                "symbol": "EURUSD",
+                "side": "buy",
+                "order_type": "limit",
+                "quantity": "1000",
+                "filled_quantity": "0",
+                "price": "1.08000",
+                "state": "accepted",
+                "custody": "venue",
+                "history": [{"state": "accepted", "ts_event": 1_766_599_210_000_000_000_u64}]
+            }]
+        })),
+    );
+    rig.app.state_mut().set_live_data(LiveData {
+        account_path: Some(CANON_ACC_1.to_owned()),
+        account_view: Some(store.view()),
+        ..Default::default()
+    });
+    let half = rig.ask(&mut agent, 1, "read", &orders_path, json!({}))["ok"].clone();
+    assert_eq!(
+        half["status"], "loading",
+        "half-loaded orders said current: {half}"
+    );
+    assert_eq!(half["rows"].as_array().unwrap().len(), 1);
+
+    // Case 2: orders is Removed (lower severity) and external_orders is Forbidden (worst):
+    // status and notice must BOTH come from the worst stream (Forbidden).
+    let mut store2 = AccountStore::new(CANON_ACC_1);
+    store2.apply(AccountStream::Orders, WatchEvent::Removed);
+    store2.apply(AccountStream::ExternalOrders, WatchEvent::Forbidden);
+    rig.app.state_mut().set_live_data(LiveData {
+        account_path: Some(CANON_ACC_1.to_owned()),
+        account_view: Some(store2.view()),
+        ..Default::default()
+    });
+    let worst = rig.ask(&mut agent, 2, "read", &orders_path, json!({}))["ok"].clone();
+    assert_eq!(
+        worst["status"], "forbidden",
+        "status did not come from worst stream: {worst}"
+    );
+    assert_eq!(
+        worst["notice"], "Access revoked",
+        "notice did not match forbidden: {worst}"
+    );
+    assert!(worst["rows"].is_null(), "{worst}");
+
+    // Case 3: both streams current -> current.
+    store.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+    );
+    rig.app.state_mut().set_live_data(LiveData {
+        account_path: Some(CANON_ACC_1.to_owned()),
+        account_view: Some(store.view()),
+        ..Default::default()
+    });
+    let ready = rig.ask(&mut agent, 3, "read", &orders_path, json!({}))["ok"].clone();
+    assert_eq!(ready["status"], "current", "{ready}");
+    assert!(ready["notice"].is_null(), "{ready}");
+}
+
+#[test]
+fn tables_return_null_rows_when_empty_and_not_current_and_empty_array_when_current() {
+    let mut rig = Rig::new();
+    let wl_id = view_id_of(&rig.app, "watchlist");
+    let pos_id = view_id_of(&rig.app, "positions");
+    let ord_id = view_id_of(&rig.app, "orders");
+    let tok = rig.dirs.agent("all", ALL_RIGHTS);
+    let mut agent = rig.hello(&tok);
+
+    rig.app.state_mut().accounts = vec![account(CANON_ACC_1)];
+    rig.app.state_mut().selected_account = Some(CANON_ACC_1.to_owned());
+
+    // Empty + LinkLost on all three table streams -> rows MUST be null, never [].
+    let mut lost_store = AccountStore::new(CANON_ACC_1);
+    lost_store.apply_instruments(Err(ClientError::Connect("lost".to_owned())));
+    lost_store.apply(
+        AccountStream::Positions,
+        WatchEvent::Resyncing {
+            cause: ClientError::Connect("lost".to_owned()),
+            wait: Duration::from_secs(1),
+        },
+    );
+    lost_store.apply(
+        AccountStream::Orders,
+        WatchEvent::Resyncing {
+            cause: ClientError::Connect("lost".to_owned()),
+            wait: Duration::from_secs(1),
+        },
+    );
+    lost_store.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Resyncing {
+            cause: ClientError::Connect("lost".to_owned()),
+            wait: Duration::from_secs(1),
+        },
+    );
+    rig.app.state_mut().set_live_data(LiveData {
+        account_path: Some(CANON_ACC_1.to_owned()),
+        account_view: Some(lost_store.view()),
+        ..Default::default()
+    });
+
+    for (id, view_id) in [(1, &wl_id), (2, &pos_id), (3, &ord_id)] {
+        let res = rig.ask(
+            &mut agent,
+            id,
+            "read",
+            &format!("client:/views/{view_id}"),
+            json!({}),
+        )["ok"]
+            .clone();
+        assert_ne!(res["status"], "current", "{res}");
+        assert!(
+            res["rows"].is_null(),
+            "empty non-current table must have rows: null, got {res}"
+        );
+    }
+
+    // Empty + Current on all three table streams -> rows MUST be [].
+    let mut cur_store = AccountStore::new(CANON_ACC_1);
+    cur_store.apply_instruments(Ok(
+        serde_json::from_value(json!({"instruments": []})).unwrap()
+    ));
+    cur_store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "snapshot", "positions": []})),
+    );
+    cur_store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+    );
+    cur_store.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+    );
+    rig.app.state_mut().set_live_data(LiveData {
+        account_path: Some(CANON_ACC_1.to_owned()),
+        account_view: Some(cur_store.view()),
+        ..Default::default()
+    });
+
+    for (id, view_id) in [(4, &wl_id), (5, &pos_id), (6, &ord_id)] {
+        let res = rig.ask(
+            &mut agent,
+            id,
+            "read",
+            &format!("client:/views/{view_id}"),
+            json!({}),
+        )["ok"]
+            .clone();
+        assert_eq!(res["status"], "current", "{res}");
+        assert_eq!(
+            res["rows"],
+            json!([]),
+            "empty current table must have rows: []"
+        );
+    }
+}
+
+#[test]
+fn focus_view_and_select_link_group_do_not_reveal_ids_without_workspace_read() {
+    let mut rig = Rig::new();
+    let ws_path = rig.app.state().workspace.path.clone();
+    let tok_w_only = rig.dirs.agent("wonly", &[("workspace", "-w-")]);
+    let tok_rw = rig.dirs.agent("rw", &[("workspace", "rw-")]);
+    let mut wonly = rig.hello(&tok_w_only);
+    let mut rw = rig.hello(&tok_rw);
+
+    // Baseline: how check_apply_rights answers an unknown view to the write-only agent.
+    let apply_unknown = rig.ask(
+        &mut wonly,
+        1,
+        "exec",
+        &ws_path,
+        json!({"op": "apply", "ops": [{"op": "remove_view", "id": "nope"}]}),
+    );
+    assert_eq!(code(&apply_unknown), "forbidden");
+
+    // Without workspace:r, unknown view/group must answer the same ("forbidden").
+    assert_eq!(
+        code(&rig.ask(
+            &mut wonly,
+            2,
+            "exec",
+            WINDOW,
+            json!({"op": "focus_view", "view": "nope"})
+        )),
+        "forbidden"
+    );
+    assert_eq!(
+        code(&rig.ask(
+            &mut wonly,
+            3,
+            "exec",
+            WINDOW,
+            json!({"op": "select_link_group", "group": "Z"})
+        )),
+        "forbidden"
+    );
+
+    // With workspace:r, unknown view/group stays "conflict".
+    assert_eq!(
+        code(&rig.ask(
+            &mut rw,
+            4,
+            "exec",
+            WINDOW,
+            json!({"op": "focus_view", "view": "nope"})
+        )),
+        "conflict"
+    );
+    assert_eq!(
+        code(&rig.ask(
+            &mut rw,
+            5,
+            "exec",
+            WINDOW,
+            json!({"op": "select_link_group", "group": "Z"})
+        )),
+        "conflict"
+    );
+}
+
+#[test]
+fn chart_watch_reconstructs_exact_read_bars_across_all_mutations() {
+    fn apply_event(bars: &mut Vec<Value>, ev: &Value) {
+        match ev["update"].as_str().unwrap() {
+            "snapshot" => {
+                *bars = ev["bars"].as_array().cloned().unwrap_or_default();
+            }
+            "delta" => {
+                for up in ev["bars_upserted"].as_array().unwrap() {
+                    if let Some(slot) = bars.iter_mut().find(|b| b["start_ns"] == up["start_ns"]) {
+                        *slot = up.clone();
+                    } else {
+                        bars.push(up.clone());
+                    }
+                }
+            }
+            other => panic!("unexpected update kind: {other}"),
+        }
+    }
+
+    let mut rig = Rig::new();
+    populate_sim1_live_data(&mut rig.app, 10);
+    let chart_id = view_id_of(&rig.app, "chart");
+    let chart_path = format!("client:/views/{chart_id}");
+    let ws_path = rig.app.state().workspace.path.clone();
+    let tok = rig.dirs.agent("all", ALL_RIGHTS);
+    let mut agent = rig.hello(&tok);
+
+    let eur = format!("{CANON_ACC_1}/instruments/cfd/EURUSD");
+    let gbp = format!("{CANON_ACC_1}/instruments/cfd/GBPUSD");
+    let step = 60_000_000_000_u64;
+
+    let mut reconstructed = Vec::new();
+    agent.send(100, "watch", &chart_path, json!({}));
+    let snap = rig.line(&agent)["event"].clone();
+    assert_eq!(snap["update"], "snapshot");
+    apply_event(&mut reconstructed, &snap);
+
+    let mut req_id = 1_u64;
+    let drain_and_check = |rig: &mut Rig,
+                           agent: &mut Agent,
+                           req_id: &mut u64,
+                           reconstructed: &mut Vec<Value>,
+                           label: &str|
+     -> Vec<Value> {
+        // One logic pass publishes any watch event from the latest state change first.
+        rig.app.run_logic(&rig.ctx);
+        *req_id += 1;
+        let id = *req_id;
+        agent.send(id, "read", &chart_path, json!({}));
+        let mut events = Vec::new();
+        let read = loop {
+            let msg = rig.line(agent);
+            if msg.get("id").and_then(Value::as_u64) == Some(100) {
+                let ev = msg["event"].clone();
+                apply_event(reconstructed, &ev);
+                events.push(ev);
+            } else if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                break msg["ok"].clone();
+            }
+        };
+        assert_eq!(
+            Value::Array(reconstructed.clone()),
+            read["bars"],
+            "reconstructed bars diverged from read at step: {label}"
+        );
+        events
+    };
+    drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "initial",
+    );
+
+    // 1. New bar appended -> delta.
+    {
+        let mut bars = (*rig.app.state().live_data.bars[&eur].bars).clone();
+        let last = bars.last().unwrap().clone();
+        bars.push(Bar {
+            start_ns: last.start_ns + step,
+            ..last
+        });
+        rig.app
+            .state_mut()
+            .live_data
+            .bars
+            .get_mut(&eur)
+            .unwrap()
+            .bars = Arc::new(bars);
+    }
+    let evs = drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "append",
+    );
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0]["update"], "delta", "{evs:?}");
+
+    // 2. Last bar updated -> delta.
+    {
+        let mut bars = (*rig.app.state().live_data.bars[&eur].bars).clone();
+        bars.last_mut().unwrap().close = rust_decimal::Decimal::new(109_999, 5);
+        rig.app
+            .state_mut()
+            .live_data
+            .bars
+            .get_mut(&eur)
+            .unwrap()
+            .bars = Arc::new(bars);
+    }
+    let evs = drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "update_last",
+    );
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0]["update"], "delta", "{evs:?}");
+
+    // 3. Old bar (index 2, neither first nor second-to-last) corrected in place, same count!
+    {
+        let mut bars = (*rig.app.state().live_data.bars[&eur].bars).clone();
+        bars[2].close = rust_decimal::Decimal::new(111_111, 5);
+        rig.app
+            .state_mut()
+            .live_data
+            .bars
+            .get_mut(&eur)
+            .unwrap()
+            .bars = Arc::new(bars);
+    }
+    let evs = drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "correct_old",
+    );
+    assert!(!evs.is_empty(), "correcting an older bar emitted no event");
+
+    // 4. Interval changed -> snapshot.
+    let step_5m = 300_000_000_000_u64;
+    let base_ns = 1_766_560_000_000_000_000_u64;
+    let bars_5m: Vec<Bar> = (0..5_u64)
+        .map(|i| {
+            let p = rust_decimal::Decimal::new(108_000 + i as i64 * 10, 5);
+            Bar {
+                start_ns: base_ns + i * step_5m,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                partial: false,
+            }
+        })
+        .collect();
+    rig.app.state_mut().live_data.bars.insert(
+        eur.clone(),
+        BarsView {
+            interval_ns: step_5m,
+            price_side: "bid",
+            since_ns: Some(base_ns),
+            bars: Arc::new(bars_5m),
+            late: 0,
+            unreadable: 0,
+        },
+    );
+    req_id += 1;
+    agent.send(
+        req_id,
+        "exec",
+        WINDOW,
+        json!({"op": "set_interval", "interval": "5m"}),
+    );
+    loop {
+        let msg = rig.line(&agent);
+        if msg.get("id").and_then(Value::as_u64) == Some(100) {
+            apply_event(&mut reconstructed, &msg["event"]);
+        } else if msg.get("id").and_then(Value::as_u64) == Some(req_id) {
+            assert!(msg.get("ok").is_some(), "{msg}");
+            break;
+        }
+    }
+    drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "interval_changed",
+    );
+
+    // 5. Instrument changed -> snapshot.
+    let bars_gbp: Vec<Bar> = (0..6_u64)
+        .map(|i| {
+            let p = rust_decimal::Decimal::new(126_000 + i as i64 * 10, 5);
+            Bar {
+                start_ns: base_ns + i * step_5m,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                partial: false,
+            }
+        })
+        .collect();
+    rig.app.state_mut().live_data.bars.insert(
+        gbp.clone(),
+        BarsView {
+            interval_ns: step_5m,
+            price_side: "bid",
+            since_ns: Some(base_ns),
+            bars: Arc::new(bars_gbp),
+            late: 0,
+            unreadable: 0,
+        },
+    );
+    req_id += 1;
+    agent.send(
+        req_id,
+        "exec",
+        &ws_path,
+        json!({"op": "apply", "ops": [{"op": "bind", "group": "A", "instrument": gbp}]}),
+    );
+    loop {
+        let msg = rig.line(&agent);
+        if msg.get("id").and_then(Value::as_u64) == Some(100) {
+            apply_event(&mut reconstructed, &msg["event"]);
+        } else if msg.get("id").and_then(Value::as_u64) == Some(req_id) {
+            assert!(msg.get("ok").is_some(), "{msg}");
+            break;
+        }
+    }
+    drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "instrument_changed",
+    );
+
+    // 6. History loaded again (prepended older bars) -> snapshot.
+    {
+        let mut bars = (*rig.app.state().live_data.bars[&gbp].bars).clone();
+        let older = Bar {
+            start_ns: base_ns - step_5m,
+            open: rust_decimal::Decimal::new(125_500, 5),
+            high: rust_decimal::Decimal::new(125_500, 5),
+            low: rust_decimal::Decimal::new(125_500, 5),
+            close: rust_decimal::Decimal::new(125_500, 5),
+            partial: false,
+        };
+        bars.insert(0, older);
+        rig.app
+            .state_mut()
+            .live_data
+            .bars
+            .get_mut(&gbp)
+            .unwrap()
+            .bars = Arc::new(bars);
+    }
+    let evs = drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "history_reloaded",
+    );
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0]["update"], "snapshot", "{evs:?}");
+
+    // 7. 500 limit reached while bars arrive (500 -> 501 -> update last at 501).
+    let bars_500: Vec<Bar> = (0..500_u64)
+        .map(|i| {
+            let p = rust_decimal::Decimal::new(126_000 + (i % 50) as i64, 5);
+            Bar {
+                start_ns: base_ns + i * step_5m,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                partial: false,
+            }
+        })
+        .collect();
+    rig.app
+        .state_mut()
+        .live_data
+        .bars
+        .get_mut(&gbp)
+        .unwrap()
+        .bars = Arc::new(bars_500.clone());
+    drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "at_500",
+    );
+
+    // Append bar 501: oldest bar leaves the 500-bar read window!
+    let mut bars_501 = bars_500;
+    let bar501 = Bar {
+        start_ns: base_ns + 500 * step_5m,
+        open: rust_decimal::Decimal::new(127_000, 5),
+        high: rust_decimal::Decimal::new(127_000, 5),
+        low: rust_decimal::Decimal::new(127_000, 5),
+        close: rust_decimal::Decimal::new(127_000, 5),
+        partial: false,
+    };
+    bars_501.push(bar501);
+    rig.app
+        .state_mut()
+        .live_data
+        .bars
+        .get_mut(&gbp)
+        .unwrap()
+        .bars = Arc::new(bars_501.clone());
+    drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "over_500_append",
+    );
+
+    // Update last bar while at 501 total: window start did not move -> delta!
+    bars_501.last_mut().unwrap().close = rust_decimal::Decimal::new(127_123, 5);
+    rig.app
+        .state_mut()
+        .live_data
+        .bars
+        .get_mut(&gbp)
+        .unwrap()
+        .bars = Arc::new(bars_501);
+    let evs = drain_and_check(
+        &mut rig,
+        &mut agent,
+        &mut req_id,
+        &mut reconstructed,
+        "over_500_update_last",
+    );
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0]["update"], "delta", "{evs:?}");
+}
