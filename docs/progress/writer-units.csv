@@ -100,3 +100,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-29,V4,delicate,batch,gemini-neon,high,4,,,pass,orchestrator,0,0,0,671f00b,two margins of tests only
 2026-12-30,C1,delicate,unit,gemini-neon,high,4495,,,fail,claude-sonnet,0,1,6,77be992,the first suite failed only in a race of an older test of the engine
 2026-12-30,C1,delicate,batch,gemini-neon,high,950,10,,pass,orchestrator,0,0,1,fcada06,with the correction of that older test in 0cc904b
+2026-12-30,C2a,delicate,unit,claude-sonnet,high,3080,20,320,pass,gemini-neon,3,4,3,8267fbf,the channel tests were written after the code
+2026-12-30,C2a,delicate,batch,claude-sonnet,high,1448,21,258,pass,gemini-neon,0,0,0,29c2020,

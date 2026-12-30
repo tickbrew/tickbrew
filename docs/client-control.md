@@ -1,6 +1,6 @@
 # Control of a running client
 
-Design contract of feature `phase2-control-channel` (`odd/tasks/phase2-control-channel.md`). Status: proposed, not built.
+Design contract of feature `phase2-control-channel` (`odd/tasks/phase2-control-channel.md`). Status: approved, being built.
 
 An agent, a script or a test reads and drives a running `tickbrew-client` through the same named operations as the
 window. The user decides which agent may do what, module by module, as with files in UNIX.
@@ -84,9 +84,13 @@ agent that runs as another system user or in a sandbox.
 
 One JSON object per line, both ways. The first line is `{"hello":1,"token":"..."}`, within 5 s and only once; anything
 else closes the connection. After it, each request is `{"id":n,"op":"read"|"watch"|"exec","path":"...","body":{...}}`,
-answered with `{"id":n,"ok":{...}}` or `{"id":n,"error":{"code":"...","message":"..."}}`. A watch sends
-`{"id":n,"event":{...}}` and ends with `{"id":n,"closed":"<reason>"}` (`grant_revoked`, `view_removed`,
+answered with `{"id":n,"ok":{...}}` or `{"id":n,"error":{"code":"...","message":"..."}}`. The operation of an `exec` is
+`body.op`, next to its fields. A watch has no `ok`: its first message is the present state. It sends
+`{"id":n,"event":{...}}`, one for all the changes of a frame, and ends with `{"id":n,"closed":"<reason>"}` (`grant_revoked`, `view_removed`,
 `workspace_changed`, `lagged`). Limits: 1 MiB per line of the agent, 16 requests and 16 watches per connection, 8 connections.
+
+Errors: `invalid`, `forbidden`, `conflict`, `unsupported`, `rate_limited`, `unavailable`. A line that is not a request
+with an `id` closes the connection, because nothing can answer it.
 
 | Path | read (`r`) | watch | exec |
 | --- | --- | --- | --- |
@@ -151,14 +155,15 @@ Rights of each operation, all `w` unless said:
 ## Order and lost requests
 
 - The socket runs outside the UI thread. Requests enter one queue, which the UI thread empties in order in
-  `eframe::App::logic`: it also runs with the window hidden, when `request_repaint` asks for it. The build measures this
-  on Wayland with the window minimized, covered and in another workspace.
+  `eframe::App::logic`: it also runs with the window hidden, when `request_repaint` asks for it. Measured on
+  Wayland (niri): a hidden window answers in 0.15 to 0.19 s.
 - Window and agent change the state through one function, with the author (`user` or `agent:<name>`): the panic close
   and the active tab, which go apart today, move there. The automatic save, the events of the Gateway and the
   answers of the panic close are taken in `logic` too. Where a desktop does not run it, requests end as `unavailable`.
 - While the user drags or resizes a module, an `apply` or a `focus_view` is `conflict`: the drag of a person is never undone.
 - A request that the UI thread has not taken within 5 s is withdrawn and answered `unavailable`: it is never applied later.
-- A request that was taken and whose connection ended is applied once; its result is in the record.
+- A request that was taken and whose connection ended is applied once; its result is in the record. One still in the queue
+  is discarded, and recorded as `unavailable`.
 
 ## Record
 
@@ -167,8 +172,12 @@ the settings. Several clients add whole lines under a lock. Each line has time, 
 used and result. It has no token, no body and no content.
 
 There is one line per connection and one per refusal. An `exec` has two: `dispatched`, written before it acts, and its
-outcome. It is refused if the first cannot be written; `dispatched` without outcome reads as unknown. The panic close of
-the window never depends on the record.
+outcome. It is refused if the first cannot be written within 1 s, and then that line is never written later;
+`dispatched` without outcome reads as unknown. The panic close of the window never depends on the record.
+
+Only `dispatched` is waited for. When the other lines come faster than they can be written, the lost ones are counted in
+a line of their own (`"event":"lost"`, `"lost":n`); an outcome is never lost that way. A line can still be lost without a
+count when the disk refuses it, or when the client ends while another program holds the record.
 
 ## Not in this feature
 
