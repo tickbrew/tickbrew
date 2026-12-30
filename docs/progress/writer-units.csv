@@ -84,3 +84,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-29,V1,delicate,unit,gemini-neon,high,1050,14,,pass,claude-sonnet,0,1,8,c0f1066,
 2026-12-29,V1,delicate,batch,gemini-neon,high,,11,,fail,orchestrator,,,,c0f1066,suite found status 0 for a wrong configuration; the prompt asked for it
 2026-12-29,V1,delicate,batch,gemini-neon,high,,5,,pass,orchestrator,0,0,0,c0f1066,
+2026-12-29,V2,delicate,unit,claude-sonnet,high,2435,37,,pass,gemini-neon,1,2,4,258993c,two surfaces were missing in the prompt
+2026-12-29,V2,delicate,batch,claude-sonnet,high,515,24,,pass,gemini-neon,0,0,1,2181da0,recheck of the blocker and the two majors only
