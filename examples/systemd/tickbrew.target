@@ -1,0 +1,38 @@
+# TickBrew as two user services, so that the trading engine outlives its Gateway: systemd ends every process
+# of a unit when its main one dies. This target has both: `tickbrew-engine.service` runs `tickbrew engine`
+# and `tickbrew-server.service` runs `tickbrew serve --no-spawn-engine`. Nothing ties one service to the
+# other: the end of one does not touch the other. They replace `tickbrew.service` (and `tickbrew guard`).
+#
+# Install:
+#   install -Dm755 target/release/tickbrew ~/.local/bin/tickbrew
+#   install -Dm644 -t ~/.config/systemd/user examples/systemd/tickbrew.target \
+#     examples/systemd/tickbrew-engine.service examples/systemd/tickbrew-server.service
+#   # Create ~/.config/tickbrew/gateway.json: both services need it.
+#   # Only if the earlier single unit is installed:
+#   systemctl --user disable --now tickbrew.service
+#   rm ~/.config/systemd/user/tickbrew.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable tickbrew.target
+#   # Optional: user services end with the last session and do not start at boot
+#   # unless you run `loginctl enable-linger`.
+#
+# Start:  systemctl --user start tickbrew.target
+# Stop:   systemctl --user stop tickbrew.target      (both, in order)
+# Log:    journalctl --user -u tickbrew-engine -u tickbrew-server
+#
+# Change the configuration (~/.config/tickbrew/gateway.json):
+#   only users, tokens, administrators or owners:
+#     systemctl --user restart tickbrew-server
+#   anything the engine reads too (accounts, instruments, ctrader, cache_database, ...):
+#     systemctl --user restart tickbrew.target
+# A new engine configuration needs the engine started again, and with it what the engine keeps only in memory
+# is lost, unless `cache_database` is configured. The server does not check that both read the same one.
+#
+# systemd only watches that a process ends: it neither ends nor reports a frozen server or engine.
+
+[Unit]
+Description=TickBrew: the trading engine and its Gateway
+Wants=tickbrew-engine.service tickbrew-server.service
+
+[Install]
+WantedBy=default.target

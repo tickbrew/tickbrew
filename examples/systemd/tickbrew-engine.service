@@ -1,0 +1,35 @@
+# The trading engine of TickBrew, part of tickbrew.target: see that file to install, start, stop, read the log
+# and change the configuration.
+#
+# Before each start it writes its part of the configuration, without users or tokens, with
+# `tickbrew engine-config`. Its settings file is in the state directory of TickBrew, where `serve` keeps it by
+# default ($XDG_STATE_HOME/tickbrew, %S/tickbrew here).
+#
+# Exit status 2 of the engine means an argument, configuration, or directory problem that needs a person to
+# fix; RestartPreventExitStatus=2 keeps systemd from retrying it. It does not cover ExecStartPre: systemd
+# applies it to the main process only, so a configuration that `tickbrew engine-config` refuses is tried
+# again every 5 s, with the reason in the log, and no engine starts until it is fixed.
+
+[Unit]
+Description=TickBrew trading engine
+PartOf=tickbrew.target
+# A passing failure is tried again with no end, as `tickbrew guard` does: a start limit would leave the stops
+# that the engine holds unwatched until a person looks.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# No RuntimeDirectory=: systemd would remove it, shared with the server, when this unit stops.
+ExecStartPre=/usr/bin/install -d -m 0700 %t/tickbrew %S/tickbrew
+ExecStartPre=%h/.local/bin/tickbrew engine-config --config %h/.config/tickbrew/gateway.json --output %t/tickbrew/engine-config.json
+ExecStart=%h/.local/bin/tickbrew engine --socket %t/tickbrew/engine.sock --config %t/tickbrew/engine-config.json --settings-file %S/tickbrew/account-settings.json
+Restart=on-failure
+RestartPreventExitStatus=2
+# systemd counts SIGHUP as a clean end, and the contract starts again after any signal.
+RestartForceExitStatus=SIGHUP
+RestartSec=5
+KillMode=mixed
+# A stop is SIGTERM, the engine's orderly stop: no order is canceled and no position closed. It has 10 s for
+# it; 30 s is only a limit before systemd sends SIGKILL to any remaining process.
+# What the engine keeps only in memory is lost with it, unless `cache_database` is configured.
+TimeoutStopSec=30

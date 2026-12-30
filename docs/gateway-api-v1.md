@@ -65,6 +65,13 @@ what the engine reported.
   during startup, or an engine that is there and is not the one configured), and `1` for anything else (locks
   taken, port in use, an engine that cannot be taken back or ended, engine failure). See
   `docs/gateway-recovery.md` § The contract of a server that can be watched for the full health and exit contract.
+- `tickbrew engine-config --config <file> --output <path>` writes the part of the engine of a configuration, for an
+  engine that no server starts (`docs/engine-outlives-gateway.md` § Without the guard): the bytes that `serve` writes
+  to `engine-config.json`, never users, tokens, administrators or owners. Both options are required. The file has
+  mode `0600` and is replaced as a whole; an output that is a symbolic link is replaced, not followed, and one that
+  is a directory is refused. Exit statuses: `0` written (one line on stdout says where); `1` a passing failure (no
+  space left, an I/O error); `2` wrong arguments or configuration, or a directory that is missing or not writable.
+  With `1` and `2` the reason goes to stderr, without any value of the configuration, and nothing is left behind.
 - `tickbrew engine-stop [--runtime-dir <dir>] [--state-dir <dir>] [--engine-socket <path>]`, with the defaults of
   `serve`, stops in order an engine that was left without a server (`docs/engine-outlives-gateway.md` § The
   Gateway). It takes the locks of `serve` and holds them until it ends, so no server starts or takes the engine

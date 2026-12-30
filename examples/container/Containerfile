@@ -1,4 +1,8 @@
-# Minimal container image for `tickbrew serve` (replaces `tickbrew guard`).
+# Minimal container image for TickBrew: its first process is `tickbrew guard`, which keeps one
+# `tickbrew serve` running; `serve` runs the trading engine.
+#
+# The engine outlives a server that dies or freezes because the guard, the first process, stays: the next
+# server takes the same engine back. A container ends with its first process, so the engine ends with the guard.
 #
 # The glibc of the base image must not be older than the glibc of the machine
 # that built `tickbrew`, or the binary will not start.
@@ -9,16 +13,21 @@
 # Podman defaults to the OCI image format, which drops HEALTHCHECK unless
 # `--format docker` is given.
 #
-# Run with `--restart on-failure:10` so the container runtime restarts a dead server:
-#   podman run -d --name tickbrew --restart on-failure:10 \
+# Run with `--restart on-failure:10` so the container runtime restarts the container if the guard fails:
+#   podman run -d --name tickbrew --restart on-failure:10 --stop-timeout 40 \
 #     --userns=keep-id:uid=10001,gid=10001 \
 #     -p 127.0.0.1:7600:7600 \
 #     -v tickbrew-state:/var/lib/tickbrew \
 #     -v ./gateway.json:/etc/tickbrew/gateway.json:ro,Z \
 #     tickbrew
 #
+# Stop it with `podman stop --time 40 tickbrew` or more (`--stop-timeout 40` above makes that the default): a
+# stop goes to the guard, which waits up to 30 s for its server to stop, and the server ends the engine in
+# order. podman kills every process after 10 s unless told otherwise, the engine among them.
+#
 # `--userns=keep-id:uid=10001,gid=10001` lets uid 10001 read gateway.json while the file with tokens stays 0600.
-# Container restart policies do not tell exit status 2 apart from other failures,
+# The guard starts a server again after a passing failure, and ends with 2 when the server does (something a
+# person has to fix). Container restart policies do not tell that status apart,
 # and podman retries without any wait; `--restart on-failure:10` means after 10
 # failures it stays stopped until a person looks.
 # `--listen 0.0.0.0:7600` binds inside the container network namespace so `-p`
@@ -49,6 +58,7 @@ EXPOSE 7600
 HEALTHCHECK --interval=10s --timeout=10s --start-period=180s --retries=3 \
     CMD tickbrew health --runtime-dir /tmp/tickbrew || exit 1
 
-ENTRYPOINT ["tickbrew", "serve", "--runtime-dir", "/tmp/tickbrew", "--state-dir", "/var/lib/tickbrew", "--listen", "0.0.0.0:7600"]
+# What follows `--`, and then CMD, are the arguments of `serve`.
+ENTRYPOINT ["tickbrew", "guard", "--runtime-dir", "/tmp/tickbrew", "--", "--state-dir", "/var/lib/tickbrew", "--listen", "0.0.0.0:7600"]
 # Without --config the image would serve public dev tokens on 0.0.0.0; this makes a missing file exit with 2.
 CMD ["--config", "/etc/tickbrew/gateway.json"]

@@ -87,8 +87,14 @@ ends with `2` for them never says `starting`. One that ends with `2` for what is
 
 ### Without the guard
 
-- systemd: `Restart=on-failure`, `RestartPreventExitStatus=2`, `RestartSec=5`, `KillMode=mixed`, and `RestartForceExitStatus=SIGHUP`, because systemd counts that signal as a clean end (see [`examples/systemd/tickbrew.service`](../examples/systemd/tickbrew.service)).
-- A container: its restart policy, and `tickbrew health` as its check (see [`examples/container/Containerfile`](../examples/container/Containerfile)). A container policy does not tell status `2` apart, and podman does not wait between tries.
+- systemd ends every process of a unit when its main one dies, so the engine has a unit of its own. The example is [`tickbrew.target`](../examples/systemd/tickbrew.target) (it says how to install it, start, stop, read the log and change the configuration) with
+  [`tickbrew-engine.service`](../examples/systemd/tickbrew-engine.service) and [`tickbrew-server.service`](../examples/systemd/tickbrew-server.service). Both are `PartOf=` the target and nothing else ties them: stopping the target stops both, and the end of one does not touch the other. The service of the server runs
+  `serve --no-spawn-engine`; the one of the engine runs `tickbrew engine-config` before each start and then `tickbrew engine`.
+- Each has `Restart=on-failure`, `RestartPreventExitStatus=2`, `RestartSec=5`, `KillMode=mixed`, `StartLimitIntervalSec=0`, and `RestartForceExitStatus=SIGHUP`, because systemd counts that signal as a clean end. `RestartPreventExitStatus=` is about the main process only: a configuration that `engine-config` refuses
+  is tried again every 5 s, and no engine starts until it is fixed. systemd neither ends nor reports a frozen server.
+- A new engine configuration needs the engine started again: what it keeps only in memory is lost with it, unless `cache_database` is configured.
+- A container ends with its first process, so the engine outlives the Gateway only when that process is the guard: the example's entry point runs it (see [`examples/container/Containerfile`](../examples/container/Containerfile)). A stop of the container has to wait for the guard (`podman stop --time 40` or more).
+  Its restart policy covers the guard itself, with `tickbrew health` as its check. A container policy does not tell status `2` apart, and podman does not wait between tries.
 
 ## Not in this feature
 
