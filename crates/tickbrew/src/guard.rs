@@ -2898,7 +2898,7 @@ mod tests {
             let mark = dir.path().join("answered");
             let timings = Timings {
                 ask_first: Duration::from_millis(50),
-                ask_every: Duration::from_secs(2),
+                ask_every: Duration::from_secs(4),
                 ask_limit: Duration::from_millis(500),
                 silence: Duration::from_millis(500),
                 kill: Duration::from_secs(1),
