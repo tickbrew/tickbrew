@@ -3,12 +3,16 @@
 
 #![cfg(unix)]
 
+#[path = "../../tickbrew-client/tests/common/gateway.rs"]
+mod gateway;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
         net::UnixListener,
+        process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -17,13 +21,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gateway::{A, Gateway, report, row};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tickbrew_client::{
     app::TickBrewApp,
+    clx::Phase,
     config::{CliConfig, DEFAULT_SERVER},
     control::ControlOptions,
-    state::{AccountOption, AppState, ConnectionState},
+    state::{AccountOption, Action, AppState, ConnectionState},
 };
 
 /// Only reached when something that should happen does not.
@@ -281,6 +287,8 @@ fn usage_errors_change_nothing_and_never_repeat_a_token() {
         vec!["exec", SESSION, "{\"no\":\"op\""],
         vec!["read", SESSION, "--client", "abc"],
         vec!["agent", "list", "--client", "1"],
+        vec!["read", SESSION, "--timeout", "1"],
+        vec!["exec", SESSION, "{}", "--timeout=1"],
     ] {
         let refused = done(dirs.command(&args, Some("t")).output().unwrap());
         assert_eq!(refused.code, 2, "{args:?} {}", refused.err);
@@ -319,6 +327,9 @@ fn every_command_has_its_help() {
         (vec!["read", "--help"], TOKEN_VAR),
         (vec!["watch", "--help"], "SIGINT"),
         (vec!["exec", "--help"], "unknown outcome"),
+        (vec!["exec", "--help"], r#"{"op":"confirm""#),
+        (vec!["--help"], r#"{"op":"confirm""#),
+        (vec!["watch", "--help"], "lagged"),
     ] {
         let help = dirs.run(&args);
         assert_eq!((help.code, help.err.as_str()), (0, ""), "{args:?}");
@@ -363,9 +374,31 @@ impl Client {
             .to_vec();
         state.selected_account = Some(SIM_1.to_owned());
         state.show_connect_form = false;
-        let mut app = TickBrewApp::with_state(state);
+        let app = TickBrewApp::with_state(state);
+        Self::open(dirs, app, false)
+    }
+
+    /// A client connected to `gateway`, as `tickbrew-client --control --control-clx`, with SIM-001 selected.
+    fn of_gateway(dirs: &Dirs, gateway: &Gateway) -> Self {
+        let app = TickBrewApp::new(CliConfig {
+            server: gateway.url.clone(),
+            token: Some("dev-alice".to_owned()),
+            workspace_path: Some(dirs.root.path().join("main.json")),
+            help: false,
+        });
+        let mut client = Self::open(dirs, app, true);
+        let started = Instant::now();
+        while client.selected() != Some(A) || gateway.sessions() == 0 {
+            client.app.run_logic(&client.ctx);
+            assert!(started.elapsed() < PATIENCE, "not connected");
+            thread::sleep(Duration::from_millis(5));
+        }
+        client
+    }
+
+    fn open(dirs: &Dirs, mut app: TickBrewApp, clx: bool) -> Self {
         let root = dirs.root.path().to_owned();
-        let options = ControlOptions::from_env(
+        let mut options = ControlOptions::from_env(
             move |key| match key {
                 "XDG_RUNTIME_DIR" => Some(root.join("run").into_os_string()),
                 "XDG_CONFIG_HOME" => Some(root.join("config").into_os_string()),
@@ -374,6 +407,7 @@ impl Client {
             },
             false,
         );
+        options.clx = clx;
         let (sender, wakes) = mpsc::channel();
         app.start_control(
             options,
@@ -422,15 +456,17 @@ fn piped(mut command: Command) -> Child {
         .unwrap()
 }
 
-/// A running `watch`, with its lines as they come.
-struct Watch {
+/// A running command that stays, with its lines as they come.
+struct Running {
     child: Child,
     lines: mpsc::Receiver<String>,
 }
 
-impl Watch {
-    fn start(dirs: &Dirs, path: &str, token: &str) -> Self {
-        let mut child = piped(dirs.command(&["watch", path], Some(token)));
+impl Running {
+    fn start(dirs: &Dirs, args: &[&str], token: &str) -> Self {
+        let mut command = dirs.command(args, Some(token));
+        command.stdin(Stdio::piped());
+        let mut child = piped(command);
         let stdout = child.stdout.take().unwrap();
         let (sender, lines) = mpsc::channel();
         thread::spawn(move || {
@@ -441,13 +477,21 @@ impl Watch {
         Self { child, lines }
     }
 
+    fn say(&mut self, body: &str) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{body}").unwrap();
+    }
+
     fn line(&self, client: &mut Client) -> Value {
         serde_json::from_str(&client.until(|| self.lines.try_recv().ok())).unwrap()
     }
 
+    /// Ends its stdin and waits for it; `out` is what it printed and was not read yet.
     fn end(mut self, client: &mut Client) -> Done {
+        drop(self.child.stdin.take());
         client.until(|| self.child.try_wait().unwrap());
-        done(self.child.wait_with_output().unwrap())
+        let mut ended = done(self.child.wait_with_output().unwrap());
+        ended.out = self.lines.iter().map(|line| line + "\n").collect();
+        ended
     }
 }
 
@@ -543,7 +587,7 @@ fn a_watch_ends_with_its_reason_or_with_success_at_sigint() {
     let token = dirs.agent("helper", &[("session", "r--")]);
     let mut client = Client::start(&dirs);
 
-    let watch = Watch::start(&dirs, SESSION, &token);
+    let watch = Running::start(&dirs, &["watch", SESSION], &token);
     assert_eq!(watch.line(&mut client)["account"], SIM_1);
     let cmdline = fs::read(format!("/proc/{}/cmdline", watch.child.id())).unwrap();
     let cmdline = String::from_utf8_lossy(&cmdline);
@@ -553,7 +597,7 @@ fn a_watch_ends_with_its_reason_or_with_success_at_sigint() {
     let ended = watch.end(&mut client);
     assert_eq!((ended.code, ended.err.as_str()), (0, ""));
 
-    let watch = Watch::start(&dirs, SESSION, &token);
+    let watch = Running::start(&dirs, &["watch", SESSION], &token);
     assert_eq!(watch.line(&mut client)["account"], SIM_1);
     assert_eq!(dirs.run(&["revoke", "helper", "session"]).code, 0);
     assert_eq!(watch.line(&mut client), json!({"closed": "grant_revoked"}));
@@ -616,25 +660,57 @@ fn with_several_clients_one_is_chosen_by_its_process_id() {
     assert_eq!(absent.code, 4, "{}", absent.err);
 }
 
-/// A listener in the place of a client; returns what it received from the one connection it takes.
+/// A listener in the place of a client, for one connection. It answers each of the lines after the greeting in turn,
+/// `""` meaning no answer, and then closes its side. Returns everything it received, up to the end.
 fn fake(
     listener: UnixListener,
-    answers: &'static [&'static str],
-) -> thread::JoinHandle<Vec<String>> {
-    thread::spawn(move || {
+    answers: Vec<String>,
+) -> (mpsc::Receiver<()>, thread::JoinHandle<Vec<String>>) {
+    let (taken, all_read) = mpsc::channel();
+    let server = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream).lines();
         let mut got = vec![reader.next().unwrap().unwrap()];
-        for answer in answers {
+        for answer in &answers {
             got.push(reader.next().unwrap().unwrap());
             if !answer.is_empty() {
                 writeln!(writer, "{answer}").unwrap();
             }
         }
+        let _ = taken.send(());
+        // With an answer that is withheld for a signal, the connection stays open.
+        if answers.last().is_none_or(|last| !last.is_empty()) {
+            writer.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        got.extend(reader.map_while(Result::ok));
+        got
+    });
+    (all_read, server)
+}
+
+/// The same, which closes its side also after an answer that was never given.
+fn fake_that_ends(listener: UnixListener, answers: &[&str]) -> thread::JoinHandle<Vec<String>> {
+    let answers: Vec<String> = answers.iter().map(|a| (*a).to_owned()).collect();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream).lines();
+        let mut got = vec![reader.next().unwrap().unwrap()];
+        for answer in &answers {
+            got.push(reader.next().unwrap().unwrap());
+            if !answer.is_empty() {
+                writeln!(writer, "{answer}").unwrap();
+            }
+        }
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
+        got.extend(reader.map_while(Result::ok));
         got
     })
 }
+
+const GREETED: &str = r#"{"id":1,"ok":{}}"#;
+const CONFIRM: [&str; 4] = ["exec", "client:/clx", r#"{"op":"confirm"}"#, ""];
 
 #[test]
 fn an_answer_that_never_comes_is_an_unknown_outcome_and_nothing_is_sent_again() {
@@ -642,18 +718,15 @@ fn an_answer_that_never_comes_is_an_unknown_outcome_and_nothing_is_sent_again() 
     let path = dirs.socket_dir().join("client-7.sock");
     // It answers the greeting and ends without answering the operation.
     for (args, code) in [
-        (vec!["exec", "client:/clx", r#"{"op":"confirm"}"#], 5),
-        (vec!["read", SESSION], 1),
-        (vec!["watch", SESSION], 1),
+        (&CONFIRM[..3], 5),
+        (&["read", SESSION][..], 1),
+        (&["watch", SESSION][..], 1),
     ] {
-        let server = fake(
-            UnixListener::bind(&path).unwrap(),
-            &[r#"{"id":1,"ok":{}}"#, ""],
-        );
-        let ended = done(dirs.command(&args, Some("t")).output().unwrap());
+        let server = fake_that_ends(UnixListener::bind(&path).unwrap(), &[GREETED, ""]);
+        let ended = done(dirs.command(args, Some("t")).output().unwrap());
         assert_eq!(ended.code, code, "{args:?} {}", ended.err);
         let got = server.join().unwrap();
-        assert_eq!(got.len(), 3);
+        assert_eq!(got.len(), 3, "{got:?}");
         assert_eq!(
             serde_json::from_str::<Value>(&got[0]).unwrap(),
             json!({"hello": 1, "token": "t"})
@@ -672,22 +745,311 @@ fn an_answer_that_never_comes_is_an_unknown_outcome_and_nothing_is_sent_again() 
 fn the_verdict_of_a_confirmation_is_in_the_exit_code() {
     let dirs = Dirs::new();
     let path = dirs.socket_dir().join("client-7.sock");
-    for (answer, code) in [
-        (r#"{"id":2,"ok":{"verdict":"done"}}"#, 0),
-        (r#"{"id":2,"ok":{"verdict":"unknown"}}"#, 5),
-        (r#"{"id":2,"ok":{"verdict":"not_everything_closed"}}"#, 6),
-        (r#"{"id":2,"ok":{"verdict":"refused"}}"#, 3),
-        (r#"{"id":2,"ok":{"verdict":"nothing_sent"}}"#, 4),
+    for (ok, code) in [
+        (r#"{"verdict":"done"}"#, 0),
+        (r#"{"verdict":"unknown"}"#, 5),
+        (r#"{"verdict":"not_everything_closed"}"#, 6),
+        (r#"{"verdict":"refused","code":"forbidden"}"#, 3),
+        (r#"{"verdict":"refused","code":"engine_unavailable"}"#, 4),
+        (r#"{"verdict":"refused","code":"settings_not_saved"}"#, 3),
+        (r#"{"verdict":"nothing_sent"}"#, 4),
     ] {
-        let answers: &'static [&'static str] = Box::leak(Box::new([r#"{"id":1,"ok":{}}"#, answer]));
-        let server = fake(UnixListener::bind(&path).unwrap(), answers);
-        let args = ["exec", "client:/clx", r#"{"op":"confirm"}"#];
-        let ended = done(dirs.command(&args, Some("t")).output().unwrap());
-        assert_eq!(ended.code, code, "{answer} {}", ended.err);
+        let answer = format!(r#"{{"id":2,"ok":{ok}}}"#);
+        let (_, server) = fake(
+            UnixListener::bind(&path).unwrap(),
+            vec![GREETED.to_owned(), answer],
+        );
+        let ended = done(dirs.command(&CONFIRM[..3], Some("t")).output().unwrap());
+        assert_eq!(ended.code, code, "{ok} {}", ended.err);
         assert!(ended.json()["verdict"].is_string());
+        assert_eq!(server.join().unwrap().len(), 3);
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn an_answer_that_cannot_be_read_says_why_and_a_long_one_is_whole() {
+    let dirs = Dirs::new();
+    let path = dirs.socket_dir().join("client-7.sock");
+    let deep = format!(r#"{{"id":2,"ok":{}{}}}"#, "[".repeat(200), "]".repeat(200));
+    for (args, code) in [(&CONFIRM[..3], 5), (&["read", SESSION][..], 1)] {
+        let answers = vec![GREETED.to_owned(), deep.clone()];
+        let (_, server) = fake(UnixListener::bind(&path).unwrap(), answers);
+        let ended = done(dirs.command(args, Some("t")).output().unwrap());
+        assert_eq!(ended.code, code, "{}", ended.err);
+        assert!(ended.err.contains("recursion limit"), "{}", ended.err);
+        assert!(!ended.err.contains("no answer"), "{}", ended.err);
         server.join().unwrap();
         fs::remove_file(&path).unwrap();
     }
+    let frame = "a".repeat(3 << 20);
+    let answers = vec![
+        GREETED.to_owned(),
+        format!(r#"{{"id":2,"ok":{{"png":"{frame}"}}}}"#),
+    ];
+    let (_, server) = fake(UnixListener::bind(&path).unwrap(), answers);
+    let ended = done(
+        dirs.command(&["read", SESSION], Some("t"))
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(ended.code, 0, "{}", ended.err);
+    assert_eq!(ended.json()["png"], frame);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_watch_that_lagged_lost_data_and_the_other_reasons_are_told() {
+    let dirs = Dirs::new();
+    let path = dirs.socket_dir().join("client-7.sock");
+    for (reason, code) in [
+        ("lagged", 1),
+        ("grant_revoked", 3),
+        ("view_removed", 0),
+        ("workspace_changed", 0),
+    ] {
+        let answers = vec![
+            GREETED.to_owned(),
+            format!(r#"{{"id":2,"closed":"{reason}"}}"#),
+        ];
+        let (_, server) = fake(UnixListener::bind(&path).unwrap(), answers);
+        let ended = done(
+            dirs.command(&["watch", SESSION], Some("t"))
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(ended.code, code, "{reason} {}", ended.err);
+        assert_eq!(ended.json(), json!({"closed": reason}));
+        server.join().unwrap();
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+/// The same program with SIGINT as a terminal leaves it: a test run that a shell started in the background ignores it,
+/// and its children inherit that. `env` replaces itself with the program, so the process is the one signaled.
+fn with_default_sigint(command: Command) -> Command {
+    let mut env = Command::new("env");
+    env.arg("--default-signal=INT")
+        .arg(command.get_program())
+        .args(command.get_args())
+        .env_clear()
+        .envs(
+            command
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
+        .stdin(Stdio::null());
+    env
+}
+
+fn interrupt(child: &Child) {
+    let pid = rustix::process::Pid::from_child(child);
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+}
+
+#[test]
+fn sigint_after_an_exec_was_sent_leaves_an_unknown_outcome() {
+    let dirs = Dirs::new();
+    let path = dirs.socket_dir().join("client-7.sock");
+    for args in [&CONFIRM[..3], &["exec", "client:/clx", "-"][..]] {
+        let answers = vec![GREETED.to_owned(), String::new()];
+        let (sent, server) = fake(UnixListener::bind(&path).unwrap(), answers);
+        let mut command = dirs.command(args, Some("t"));
+        command.stdin(Stdio::piped());
+        let mut child = piped(command);
+        let mut stdin = child.stdin.take().unwrap();
+        if args[2] == "-" {
+            writeln!(stdin, "{}", CONFIRM[2]).unwrap();
+        }
+        sent.recv_timeout(PATIENCE).unwrap();
+        interrupt(&child);
+        let ended = done(child.wait_with_output().unwrap());
+        assert_eq!(ended.code, 5, "{}", ended.err);
+        assert_eq!(
+            ended.json(),
+            json!({"state": "unknown", "path": "client:/clx"})
+        );
+        assert_eq!(server.join().unwrap().len(), 3);
+        fs::remove_file(&path).unwrap();
+    }
+
+    // Before it was sent, SIGINT is what it is for every command.
+    let listener = UnixListener::bind(&path).unwrap();
+    let child = piped(with_default_sigint(dirs.command(&CONFIRM[..3], Some("t"))));
+    let (stream, _) = listener.accept().unwrap();
+    let mut lines = BufReader::new(stream).lines();
+    lines.next().unwrap().unwrap();
+    lines.next().unwrap().unwrap();
+    interrupt(&child);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.signal(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(lines.next().is_none(), "the operation was sent");
+}
+
+#[test]
+fn a_lost_connection_ends_a_session_and_nothing_more_is_sent() {
+    let dirs = Dirs::new();
+    let path = dirs.socket_dir().join("client-7.sock");
+    let server = fake_that_ends(
+        UnixListener::bind(&path).unwrap(),
+        &[GREETED, r#"{"id":2,"ok":{"n":1}}"#, ""],
+    );
+    let mut command = dirs.command(&["exec", SESSION, "-"], Some("t"));
+    command.stdin(Stdio::piped());
+    let mut child = piped(command);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"op\":\"a\"}\n{\"op\":\"b\"}\n{\"op\":\"c\"}\n{\"op\":\"d\"}\n")
+        .unwrap();
+    let ended = done(child.wait_with_output().unwrap());
+    assert_eq!(ended.code, 5, "{}", ended.err);
+    let lines: Vec<Value> = ended
+        .out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let not_sent = json!({"state": "not_sent", "path": SESSION});
+    assert_eq!(
+        lines,
+        [
+            json!({"n": 1}),
+            json!({"state": "unknown", "path": SESSION}),
+            not_sent.clone(),
+            not_sent,
+        ]
+    );
+    let got = server.join().unwrap();
+    assert_eq!(got.len(), 4, "{got:?}");
+}
+
+#[test]
+fn a_session_goes_on_after_a_refusal_and_after_a_line_that_is_no_object() {
+    let dirs = Dirs::new();
+    let token = dirs.agent("helper", &[("session", "rw-"), ("workspace", "-w-")]);
+    let mut client = Client::start(&dirs);
+    let mut session = Running::start(&dirs, &["exec", SESSION, "-"], &token);
+
+    session.say(r#"{"op":"select_account","account":"adapter:/sim/demo/NONE"}"#);
+    assert_eq!(session.line(&mut client)["error"]["code"], "conflict");
+    session.say("[1]");
+    assert_eq!(session.line(&mut client)["error"]["code"], "usage");
+    session.say(&json!({"op": "select_account", "account": SIM_2}).to_string());
+    assert_eq!(session.line(&mut client), json!({}));
+    assert_eq!(client.selected(), Some(SIM_2));
+    let ended = session.end(&mut client);
+    assert_eq!((ended.code, ended.out.as_str()), (0, ""), "{}", ended.err);
+    // One connection for all of them.
+    client.app.run_logic(&client.ctx);
+    assert!(client.app.flush_control_record(PATIENCE));
+    let record = fs::read_to_string(dirs.root.path().join("state/tickbrew/control.jsonl")).unwrap();
+    assert_eq!(record.matches(r#""connected""#).count(), 1, "{record}");
+
+    // The exit code is that of the last body.
+    let mut session = Running::start(&dirs, &["exec", SESSION, "-"], &token);
+    session.say("nothing");
+    assert_eq!(session.line(&mut client)["error"]["code"], "usage");
+    assert_eq!(session.end(&mut client).code, 2);
+}
+
+#[test]
+fn the_panic_close_is_opened_and_confirmed_in_one_session() {
+    let dirs = Dirs::new();
+    let token = dirs.agent("helper", &[("clx", "rwx")]);
+    let gateway = Gateway::start();
+    gateway.settings("on", "full");
+    let mut client = Client::of_gateway(&dirs, &gateway);
+    let open = json!({"op": "open", "account": A}).to_string();
+
+    let mut session = Running::start(&dirs, &["exec", "client:/clx", "-"], &token);
+    session.say(&open);
+    let opened = session.line(&mut client);
+    let value = opened["confirmation"].as_str().expect("a confirmation");
+    assert!(gateway.posts().is_empty());
+    gateway.answer(gateway::Answer::Reply(
+        200,
+        report(json!({"results": [row("order", "O-1", "canceled")]})),
+    ));
+    session.say(&json!({"op": "confirm", "account": A, "confirmation": value}).to_string());
+    assert_eq!(session.line(&mut client)["verdict"], "done");
+    assert_eq!(gateway.posts().len(), 1);
+    let ended = session.end(&mut client);
+    assert_eq!((ended.code, ended.err.as_str()), (0, ""));
+
+    // The end of stdin after `open` sends nothing, and the confirmation closes with the connection.
+    let mut session = Running::start(&dirs, &["exec", "client:/clx", "-"], &token);
+    session.say(&json!({"op": "dismiss"}).to_string());
+    session.line(&mut client);
+    session.say(&open);
+    assert!(session.line(&mut client)["confirmation"].is_string());
+    assert!(matches!(
+        client.app.clx_mut().phase(),
+        Phase::Confirming { .. }
+    ));
+    assert_eq!(session.end(&mut client).code, 0);
+    let started = Instant::now();
+    while !matches!(client.app.clx_mut().phase(), Phase::Idle) {
+        client.app.run_logic(&client.ctx);
+        assert!(started.elapsed() < PATIENCE, "still open");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(gateway.posts().len(), 1);
+}
+
+#[test]
+fn a_watch_into_a_pipe_that_ended_ends_quietly() {
+    let dirs = Dirs::new();
+    let token = dirs.agent("helper", &[("session", "r--")]);
+    let mut client = Client::start(&dirs);
+    let mut watch = piped(dirs.command(&["watch", SESSION], Some(&token)));
+    let mut head = Command::new("head")
+        .args(["-n", "1"])
+        .stdin(watch.stdout.take().unwrap())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    client.until(|| head.try_wait().unwrap());
+    client.app.dispatch(Action::SelectAccount(SIM_2.to_owned()));
+    client.until(|| watch.try_wait().unwrap());
+    let ended = done(watch.wait_with_output().unwrap());
+    assert_eq!((ended.code, ended.err.as_str()), (0, ""));
+}
+
+#[test]
+fn a_token_that_cannot_be_written_leaves_no_agent() {
+    let dirs = Dirs::new();
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let mut command = dirs.command(&["agent", "add", "helper"], None);
+    command.stdout(full).stderr(Stdio::piped());
+    let child = command.spawn().unwrap();
+    let ended = done(child.wait_with_output().unwrap());
+    assert_eq!(ended.code, 1, "{}", ended.err);
+    assert!(ended.err.contains("removed"), "{}", ended.err);
+    assert_eq!(file(&dirs)["agents"], json!({}));
+
+    // With stdout closed nothing is added at all.
+    let dirs = Dirs::new();
+    let mut shell = Command::new("sh");
+    let added = dirs.command(&["agent", "add", "helper"], None);
+    shell
+        .args(["-c", "exec \"$0\" \"$@\" >&-"])
+        .arg(added.get_program())
+        .args(added.get_args())
+        .env_clear()
+        .envs(
+            added
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        );
+    let ended = done(shell.output().unwrap());
+    assert_eq!(ended.code, 1, "{}", ended.err);
+    assert!(ended.err.contains("stdout is closed"), "{}", ended.err);
+    assert!(!dirs.settings().exists());
 }
 
 #[test]

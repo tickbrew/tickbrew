@@ -90,7 +90,8 @@ export TICKBREW_AGENT_TOKEN=$(./target/release/tickbrew control agent add helper
 ./target/release/tickbrew control revoke helper
 ```
 
-`tickbrew control exec PATH JSON` sends an operation, `agent list` shows who has which rights, and `--help` on each
+`tickbrew control exec PATH JSON` sends an operation; `exec PATH -` sends one per line of stdin on one connection, which
+the panic close needs (`open`, then `confirm` with the value of its answer, to `client:/clx`). `agent list` shows who has which rights, and `--help` on each
 command says the rest. `x` on `clx`, which confirms the panic close, also needs the client to run with `--control-clx`.
 
 Design contracts live in [`docs/`](docs/): the [Gateway API](docs/gateway-api-v1.md), the

@@ -5,7 +5,7 @@
 #[cfg(unix)]
 mod connect;
 
-use std::{ffi::OsString, time::Duration};
+use std::ffi::OsString;
 
 use serde_json::{Map, Value, json};
 use tickbrew_client_core::control::{
@@ -16,9 +16,11 @@ use tickbrew_client_core::control::{
 use crate::client::{OK, REFUSED, TRANSPORT, USAGE, out_line};
 
 const TOKEN_VARIABLE: &str = "TICKBREW_AGENT_TOKEN";
-/// The panic close can take 30 s; this only bounds an answer that never comes.
-const EXEC_TIMEOUT_SECS: f64 = 120.0;
-const READ_TIMEOUT_SECS: f64 = 10.0;
+/// The panic close is opened and confirmed on one connection, so it needs `exec PATH -`.
+const PANIC_CLOSE: &str = r#"Panic close, both steps on one connection, one body per line (the answer to open has the confirmation):
+  tickbrew control exec client:/clx -
+  {"op":"open","account":"adapter:/sim/TickBrew/sim/SIM-001"}
+  {"op":"confirm","account":"adapter:/sim/TickBrew/sim/SIM-001","confirmation":"<from the answer to open>"}"#;
 
 const HELP: &str = "usage: tickbrew control <command> [options]
 
@@ -34,7 +36,7 @@ settings file ($XDG_CONFIG_HOME/tickbrew/control.json, default ~/.config); no cl
 a client started with `tickbrew-client --control`, with the token in $TICKBREW_AGENT_TOKEN:
   read PATH                       print what a path has now
   watch PATH                      stream a path, one JSON line per message
-  exec PATH <json>|-              send an operation to a path
+  exec PATH <json>|-              send an operation to a path, or one per line of stdin with -
 
 A running client reads the settings file again by itself. Run `tickbrew control <command> --help`.";
 
@@ -87,23 +89,26 @@ fn help(command: &str) -> String {
         ),
         "read" => format!(
             "usage: tickbrew control read [options] PATH\n\nPrint what a path of a running client has now, as one \
-             JSON line. `client:/` lists what the agent may use.\n\n{USE_OPTIONS}\n\n  --timeout <secs>  client \
-             deadline (default {READ_TIMEOUT_SECS:.0})"
+             JSON line. `client:/` lists what the agent may use.\n\n{USE_OPTIONS}"
         ),
         "watch" => format!(
             "usage: tickbrew control watch [options] PATH\n\nPrint the present state of a path and then each change, \
              one JSON line per message. It ends with {{\"closed\":\"<reason>\"}}\n(exit 3 for grant_revoked, \
-             otherwise 0), or with exit 0 at SIGINT.\n\n{USE_OPTIONS}"
+             1 for lagged, which means changes were lost, otherwise 0), or with exit 0 at SIGINT.\n\n{USE_OPTIONS}"
         ),
         "exec" => format!(
             "usage: tickbrew control exec [options] PATH <json>|-\n\nSend an operation, a JSON object with its \
-             \"op\", and print the answer as one JSON line. With - it is read from stdin,\nwhich keeps a \
-             confirmation value out of the arguments. Nothing is ever sent twice. Without an answer the outcome is \
-             unknown:\n{{\"state\":\"unknown\",\"path\":...}} and exit 5. For the confirmation of the panic close \
-             the verdict is in the exit code too:\n5 unknown outcome, 6 not everything closed, 3 refused, 4 nothing \
-             sent.\n\n{USE_OPTIONS}\n\n  --timeout <secs>  client deadline (default {EXEC_TIMEOUT_SECS:.0})"
+             \"op\", and print the answer as one JSON line. Nothing is ever sent twice. Without\nan answer, or at \
+             SIGINT after it was sent, the outcome is unknown: {{\"state\":\"unknown\",\"path\":...}} and exit 5.\nFor \
+             the confirmation of the panic close the verdict is in the exit code too: 5 unknown outcome,\n6 not \
+             everything closed, 3 refused, 4 nothing sent or the engine could not take it.\n\nWith - each line of \
+             stdin is one body, all on one connection, each sent after the answer of the one before\nwas printed, \
+             until the end of stdin. Each body has one line on stdout: its answer, {{\"error\":...}} (a line \
+             that\nis no JSON object has the code usage), or a state, unknown or not_sent when the connection was \
+             lost.\nThe exit code is that of the last body, or 5 when an outcome stayed unknown.\n\n{PANIC_CLOSE}\n\n\
+             {USE_OPTIONS}"
         ),
-        _ => HELP.to_owned(),
+        _ => format!("{HELP}\n\n{PANIC_CLOSE}"),
     }
 }
 
@@ -115,7 +120,6 @@ fn modules() -> String {
 struct Parsed {
     words: Vec<String>,
     client: Option<u32>,
-    timeout: Option<Duration>,
     help: bool,
 }
 
@@ -157,15 +161,6 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
                         .map_err(|_| "--client takes a process id".to_owned())?,
                 );
             }
-            "--timeout" => {
-                parsed.timeout = value()?
-                    .parse()
-                    .ok()
-                    .filter(|secs| *secs > 0.0)
-                    .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
-                    .map(Some)
-                    .ok_or("--timeout takes a number of seconds above 0")?;
-            }
             "--token" => {
                 return Err(format!(
                     "tokens are never accepted as an argument; set {TOKEN_VARIABLE}"
@@ -206,9 +201,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
     #[cfg(unix)]
     match words.as_slice() {
         ["read" | "watch" | "exec", ..] => use_client(&parsed),
-        _ if parsed.client.is_some() || parsed.timeout.is_some() => {
-            usage_error("--client and --timeout are only for read, watch and exec")
-        }
+        _ if parsed.client.is_some() => usage_error("--client is only for read, watch and exec"),
         _ => match administer(&words) {
             Ok(code) => code,
             Err(Failure::Usage(message)) => usage_error(&message),
@@ -273,16 +266,26 @@ fn administer(words: &[&str]) -> Result<i32, Failure> {
 }
 
 fn add(file: &ControlSettingsFile, name: &AgentName) -> Result<i32, Failure> {
+    #[cfg(unix)]
+    if stdout_is_closed() {
+        eprintln!("tickbrew control: stdout is closed, the token would be lost; nothing was added");
+        return Ok(TRANSPORT);
+    }
     let token = file.add_agent(name)?;
     let mut stdout = std::io::stdout().lock();
     if let Err(e) =
         std::io::Write::write_all(&mut stdout, format!("{}\n", token.as_str()).as_bytes())
             .and_then(|()| std::io::Write::flush(&mut stdout))
     {
-        eprintln!(
-            "tickbrew control: agent {name} was added but its token could not be written ({e}); \
-             remove it and add it again"
-        );
+        match file.remove_agent(name) {
+            Ok(()) => eprintln!(
+                "tickbrew control: the token of agent {name} could not be written ({e}); the agent was removed"
+            ),
+            Err(remove) => eprintln!(
+                "tickbrew control: the token of agent {name} could not be written ({e}), and the agent could not \
+                 be removed ({remove}); remove it with `tickbrew control agent remove {name}`"
+            ),
+        }
         return Ok(TRANSPORT);
     }
     eprintln!(
@@ -290,6 +293,21 @@ fn add(file: &ControlSettingsFile, name: &AgentName) -> Result<i32, Failure> {
          {TOKEN_VARIABLE},\nthen grant rights with `tickbrew control grant {name} MODULE RIGHTS`."
     );
     Ok(OK)
+}
+
+/// A program that is started with stdout closed finds /dev/null there, opened to read and write; a redirection to
+/// /dev/null opens it only to write.
+#[cfg(unix)]
+fn stdout_is_closed() -> bool {
+    use rustix::fs::{OFlags, fcntl_getfl, fstat, stat};
+    let stdout = std::io::stdout();
+    let (Ok(out), Ok(null), Ok(flags)) = (fstat(&stdout), stat("/dev/null"), fcntl_getfl(&stdout))
+    else {
+        return true;
+    };
+    out.st_rdev == null.st_rdev
+        && out.st_mode == null.st_mode
+        && flags & OFlags::RWMODE == OFlags::RDWR
 }
 
 fn list(file: &ControlSettingsFile) -> Result<i32, Failure> {
@@ -319,24 +337,17 @@ fn list(file: &ControlSettingsFile) -> Result<i32, Failure> {
 #[cfg(unix)]
 fn use_client(parsed: &Parsed) -> i32 {
     let (verb, path, body) = match parsed.words.as_slice() {
-        [verb, path] if verb != "exec" => (verb.as_str(), path.as_str(), json!({})),
-        [verb, path, body] if verb == "exec" => match exec_body(body) {
-            Ok(body) => (verb.as_str(), path.as_str(), body),
-            Err(message) => return usage_error(&message),
+        [verb, path] if verb != "exec" => (verb.as_str(), path.as_str(), Some(json!({}))),
+        [verb, path, body] if verb == "exec" && body == "-" => (verb.as_str(), path.as_str(), None),
+        [verb, path, body] if verb == "exec" => match serde_json::from_str::<Value>(body) {
+            Ok(body) if body.is_object() => (verb.as_str(), path.as_str(), Some(body)),
+            _ => return usage_error("the body must be a JSON object"),
         },
         _ => return usage_error("expected read PATH, watch PATH or exec PATH <json>|-"),
     };
-    if verb == "watch" && parsed.timeout.is_some() {
-        return usage_error("--timeout is not an option of watch");
-    }
     let token = match std::env::var(TOKEN_VARIABLE) {
         Ok(token) if !token.is_empty() => token,
         _ => return usage_error(&format!("set the token of the agent in {TOKEN_VARIABLE}")),
-    };
-    let default = if verb == "exec" {
-        EXEC_TIMEOUT_SECS
-    } else {
-        READ_TIMEOUT_SECS
     };
     connect::run(connect::Call {
         verb,
@@ -344,20 +355,5 @@ fn use_client(parsed: &Parsed) -> i32 {
         body,
         token: &token,
         client: parsed.client,
-        timeout: parsed.timeout.unwrap_or(Duration::from_secs_f64(default)),
     })
-}
-
-#[cfg(unix)]
-fn exec_body(arg: &str) -> Result<Value, String> {
-    let text = if arg == "-" {
-        std::io::read_to_string(std::io::stdin())
-            .map_err(|e| format!("cannot read the body from stdin: {e}"))?
-    } else {
-        arg.to_owned()
-    };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(body) if body.is_object() => Ok(body),
-        _ => Err("the body must be a JSON object".to_owned()),
-    }
 }
