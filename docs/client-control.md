@@ -96,7 +96,7 @@ with an `id` closes the connection, because nothing can answer it.
 | --- | --- | --- | --- |
 | `client:/` | the operations this agent may use now | no | none |
 | `client:/session` | server address, user, state of the link and the engine, selected account, path and save state of the workspace | yes | `select_account`, `retry` |
-| `client:/window` | focus, active tabs, active link group, theme | yes | `focus_view`, `select_link_group`, `set_theme`, `set_interval`, `set_order_filter`, `set_show_closed`, `dismiss_restart_notice`, `close_symbol_search`, `close_connect_form` |
+| `client:/window` | focus, active tabs, active link group, theme, interval, filters, and which notice or form is open | yes | `focus_view`, `select_link_group`, `set_theme`, `set_interval`, `set_order_filter`, `set_show_closed`, `dismiss_restart_notice`, `close_symbol_search`, `close_connect_form` |
 | `workspaces:/<user>/<workspace>` | the document, as in its contract | yes | `apply`, as in its contract |
 | `workspaces:/<user>/<workspace>/views/<id>` | the entry of the view, as in its contract | yes | none |
 | `client:/views/<id>` | what the view shows, as data: bars, quotes, rows | yes | `set_range`, `follow_latest` (charts) |
@@ -123,6 +123,15 @@ Rights of each operation, all `w` unless said:
 
 - The rights of an `apply` are those of its operations in order, on a copy: a view added or linked by one counts for
   the next. One refusal refuses all, and nothing changes.
+- `client:/views/<id>` says with `status` how fresh its data is. `rows` is `[]` only when there are none, known now;
+  without rows and without being current it is `null`. Orders are `current` only when both of their streams are.
+- A chart gives its last 500 bars, with `bars_total` and `bars_truncated`. Its watch begins with
+  `"update":"snapshot"` and `bars`; then `"update":"delta"` with `bars_upserted`, the new and changed bars at the end.
+  What a delta cannot tell exactly (another instrument or interval, a corrected old bar, a moved window) is a new snapshot.
+- `set_range` takes `from` and `to` in nanoseconds and, like `follow_latest`, does not change the document. A range that the chart refuses
+  is `invalid`; without bars it is `conflict`.
+- An unknown view or link group in `focus_view` or `select_link_group` is `conflict`, and `forbidden` to an agent without
+  `r` on `workspace`, who does not learn which ones exist.
 - `set_window` is `unsupported` in this delivery. `set_privacy` is always `forbidden`: it belongs to the user.
 - A change of a workspace that is read-only or cannot be saved is `conflict`, and nothing changes. An accepted one is
   saved with the ordinary delay; `client:/session` says whether it was, and why not.
