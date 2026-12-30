@@ -103,20 +103,23 @@ Rules:
 ## Maintainer testing
 
 The maintainer tests what each feature delivers, as a user, before the project grows further, and steers the next
-changes from that. Checks inside a feature (smoke tests of a task, browser measurements, failure paths) are the
-orchestrator's: it runs them itself, in the browser with the Playwright tools, and removes the `.playwright-mcp/`
-directory they leave in the checkout. At the close of every feature:
+changes from that. Checks inside a feature (smoke tests of a task, browser measurements, failure paths) and every
+simulation are the orchestrator's: it runs them itself. Browser checks use the Playwright tools, and the
+`.playwright-mcp/` directory they leave in the checkout is removed. At the close of every feature (maintainer,
+2026-12-29, L15 and L16 of `odd/tasks/phase2-engine-outlives.md`):
 
-1. Leave a TickBrew session running (Gateway and engine, plus a client only when the feature has one, started in
-   the background from the feature worktree) with the configuration that exercises the feature. The Vela web client
-   in `client/` is discarded (VISION.md § Client decision): do not start it for tests.
-2. Browser tests run in an isolated Chromium that the orchestrator launches in the background:
+1. The orchestrator operates the test and narrates it in the chat, one step at a time: what it does and what the
+   maintainer should see. The maintainer only watches, in one window, and never has to read a separate guide or run
+   commands. When a feature touches a broker, the preferred test is a run on the demo account, with permission for
+   each run.
+2. The maintainer's own test is using, on the demo accounts, the features of TickBrew that are already produced: leave
+   them ready to use (programs built, session started in the background) and say in the chat what is new.
+3. The Vela web client in `client/` is discarded (VISION.md § Client decision): do not start it for tests. Browser
+   tests run in an isolated Chromium that the orchestrator launches in the background:
    `chromium-browser --user-data-dir=<mktemp -d profile> --no-first-run --no-default-browser-check
    --disable-extensions --disable-sync --disable-background-networking --new-window <url>`, stopped by its task
-   id at the end. Never use the maintainer's own browser profile (its tabs and extensions skew measurements). Give
-   step-by-step instructions: URL, user, what to click and what each step should show, including the feature's
-   failure and `unknown` states.
-3. Record the maintainer's feedback in the feature document's `## Log` verbatim; it may reopen tasks.
+   id at the end. Never use the maintainer's own browser profile (its tabs and extensions skew measurements).
+4. Record the maintainer's feedback in the feature document's `## Log` verbatim; it may reopen tasks.
 
 ## Broker accounts (outside the local simulator)
 
