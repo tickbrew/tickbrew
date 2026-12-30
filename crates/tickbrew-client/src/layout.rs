@@ -798,3 +798,115 @@ pub fn restore_active_views(
         }
     }
 }
+
+/// Brings `view_id`'s tab to the front of its tab stack in `tree`.
+pub fn activate_view_tab(tree: &mut Tree<String>, view_id: &str) -> bool {
+    let Some(pane_tile_id) = tree.tiles.iter().find_map(|(&id, tile)| match tile {
+        Tile::Pane(vid) if vid == view_id => Some(id),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Some(tab_tile_id) = tree.tiles.iter().find_map(|(&id, tile)| match tile {
+        Tile::Container(Container::Tabs(tabs)) if tabs.children.contains(&pane_tile_id) => Some(id),
+        _ => None,
+    }) else {
+        return false;
+    };
+    if let Some(Tile::Container(Container::Tabs(tabs))) = tree.tiles.get_mut(tab_tile_id) {
+        tabs.set_active(pane_tile_id);
+        true
+    } else {
+        false
+    }
+}
+
+/// Collects every non-empty tab stack in `arrangement` in deterministic pre-order.
+pub fn arrangement_tab_stacks(arrangement: &ArrangementNode) -> Vec<Vec<String>> {
+    let mut stacks = Vec::new();
+    collect_arrangement_stacks(arrangement, &mut stacks);
+    stacks
+}
+
+fn collect_arrangement_stacks(node: &ArrangementNode, out: &mut Vec<Vec<String>>) {
+    match node {
+        ArrangementNode::Tabs { tabs, .. } => {
+            if !tabs.is_empty() {
+                out.push(tabs.clone());
+            }
+        }
+        ArrangementNode::Split { children, .. } => {
+            for child in children {
+                collect_arrangement_stacks(child, out);
+            }
+        }
+    }
+}
+
+/// Reconciles the active tab view id of each tab stack in `arrangement` against `current` and an
+/// optional `focus_view` that wins in its stack.
+pub fn sync_active_tabs(
+    arrangement: &ArrangementNode,
+    current: &[String],
+    focus_view: Option<&str>,
+) -> Vec<String> {
+    arrangement_tab_stacks(arrangement)
+        .into_iter()
+        .filter_map(|stack| {
+            if let Some(focus) = focus_view
+                && stack.iter().any(|id| id == focus)
+            {
+                return Some(focus.to_owned());
+            }
+            if let Some(existing) = current.iter().find(|id| stack.contains(id)) {
+                return Some(existing.clone());
+            }
+            stack.into_iter().next()
+        })
+        .collect()
+}
+
+/// Applies every active tab view id in `active_tabs` to its tab stack in `tree`.
+pub fn apply_active_tabs(tree: &mut Tree<String>, active_tabs: &[String]) {
+    for view_id in active_tabs {
+        activate_view_tab(tree, view_id);
+    }
+}
+
+/// Returns the active view id of every tab stack in `tree` in pre-order traversal from `root`.
+pub fn active_tabs_from_tree(tree: &Tree<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(root) = tree.root {
+        collect_tree_active_tabs(&tree.tiles, root, &mut out);
+    }
+    out
+}
+
+fn collect_tree_active_tabs(tiles: &Tiles<String>, tile_id: TileId, out: &mut Vec<String>) {
+    let Some(tile) = tiles.get(tile_id) else {
+        return;
+    };
+    match tile {
+        Tile::Pane(view_id) => out.push(view_id.clone()),
+        Tile::Container(Container::Tabs(tabs)) => {
+            let active = tabs.active.or_else(|| tabs.children.first().copied());
+            if let Some(active_id) = active {
+                match tiles.get(active_id) {
+                    Some(Tile::Pane(view_id)) => out.push(view_id.clone()),
+                    Some(Tile::Container(_)) => collect_tree_active_tabs(tiles, active_id, out),
+                    None => {}
+                }
+            }
+        }
+        Tile::Container(Container::Linear(linear)) => {
+            for &child in &linear.children {
+                collect_tree_active_tabs(tiles, child, out);
+            }
+        }
+        Tile::Container(Container::Grid(grid)) => {
+            for &child in grid.children() {
+                collect_tree_active_tabs(tiles, child, out);
+            }
+        }
+    }
+}

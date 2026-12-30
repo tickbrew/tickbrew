@@ -3791,3 +3791,107 @@ fn a_workspace_that_cannot_be_saved_still_follows_the_account() {
     // Only in memory.
     assert_eq!(state.workspace_status, status);
 }
+
+#[test]
+fn focus_view_brings_its_tab_to_the_front() {
+    let state = AppState::new(CliConfig::default());
+    let orders_id = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "orders")
+        .unwrap()
+        .id
+        .clone();
+    let positions_id = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "positions")
+        .unwrap()
+        .id
+        .clone();
+
+    let mut app = TickBrewApp::with_state(state);
+    assert_eq!(
+        tickbrew_client::layout::capture_active_views(app.tree()).get(&orders_id),
+        Some(&positions_id)
+    );
+
+    app.dispatch(Action::FocusView {
+        view_id: orders_id.clone(),
+    });
+
+    assert_eq!(
+        app.state().active_view_id.as_deref(),
+        Some(orders_id.as_str())
+    );
+    assert_eq!(
+        tickbrew_client::layout::capture_active_views(app.tree()).get(&orders_id),
+        Some(&orders_id),
+        "Action::FocusView must activate the view's tab in the tile tree"
+    );
+    assert!(app.state().active_tabs.contains(&orders_id));
+}
+
+#[test]
+fn clicking_a_tab_keeps_state_and_tiles_in_sync() {
+    let mut state = AppState::new(CliConfig::default());
+    state.show_connect_form = false;
+    let positions_id = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "positions")
+        .unwrap()
+        .id
+        .clone();
+    let orders_id = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "orders")
+        .unwrap()
+        .id
+        .clone();
+    let account_id = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "account")
+        .unwrap()
+        .id
+        .clone();
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    assert_eq!(
+        harness.state().state().active_tabs,
+        tickbrew_client::layout::active_tabs_from_tree(harness.state().tree())
+    );
+    assert!(harness.state().state().active_tabs.contains(&positions_id));
+
+    for (label, expected_id) in [
+        ("Orders", &orders_id),
+        ("Account", &account_id),
+        ("Positions", &positions_id),
+    ] {
+        harness.get_by_label(label).click();
+        harness.run();
+        assert_eq!(
+            harness.state().state().active_view_id.as_deref(),
+            Some(expected_id.as_str())
+        );
+        assert!(harness.state().state().active_tabs.contains(expected_id));
+        assert_eq!(
+            harness.state().state().active_tabs,
+            tickbrew_client::layout::active_tabs_from_tree(harness.state().tree()),
+            "state.active_tabs and egui_tiles must agree after clicking {label}"
+        );
+    }
+}

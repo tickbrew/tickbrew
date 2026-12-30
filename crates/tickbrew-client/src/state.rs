@@ -14,7 +14,9 @@ use tickbrew_client_core::{
 use crate::{
     config::{CliConfig, config_base_dir},
     gateway::GatewayEvent,
-    layout::{largest_tabs_path, split_tabs_at, tabs_at_path, tabs_path_for_view},
+    layout::{
+        largest_tabs_path, split_tabs_at, sync_active_tabs, tabs_at_path, tabs_path_for_view,
+    },
     rules::{
         OrderFilter, QuoteFlashState, account_of_instrument, account_parts_from_path,
         can_follow_link_group, canonical_instrument_path, engine_is_down,
@@ -155,6 +157,9 @@ pub enum Action {
     FocusView {
         view_id: String,
     },
+    ActivateTab {
+        view_id: String,
+    },
     ToggleTheme,
     SetTheme(ThemeMode),
     SelectAccount(String),
@@ -185,8 +190,20 @@ pub enum Action {
         symbol_key: String,
     },
     ToggleShowClosedPositions,
+    SetShowClosedPositions(bool),
     SetOrderFilter(OrderFilter),
     DismissRestartNotice,
+    ApplyWorkspace {
+        ops: Vec<WorkspaceOp>,
+    },
+    ChartSetRange {
+        view_id: String,
+        from_ns: u64,
+        to_ns: u64,
+    },
+    ChartFollowLatest {
+        view_id: String,
+    },
 }
 
 /// Who asks for a change: the person at the window, or an agent through the control channel.
@@ -212,10 +229,23 @@ impl std::fmt::Debug for ConnectRequest {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChartRangeAction {
+    SetRange {
+        view_id: String,
+        from_ns: u64,
+        to_ns: u64,
+    },
+    FollowLatest {
+        view_id: String,
+    },
+}
+
 #[derive(Debug, Default)]
 pub struct DispatchOutcome {
     pub tree_needs_rebuild: bool,
     pub focus_view: Option<String>,
+    pub chart_range: Option<ChartRangeAction>,
     pub connect_request: Option<ConnectRequest>,
     pub theme_changed: bool,
     pub feeds_reset: bool,
@@ -241,7 +271,9 @@ pub struct AppState {
     pub save_blocked: bool,
     pub theme_mode: ThemeMode,
     pub active_view_id: Option<String>,
+    pub active_tabs: Vec<String>,
     pub active_link_group: Option<String>,
+    pub workspace_generation: u64,
     pub interval: String,
     pub connection: ConnectionState,
     pub reconnect_attempt: ReconnectAttempt,
@@ -323,6 +355,12 @@ impl AppState {
         config: CliConfig,
     ) -> Self {
         let active_view_id = workspace.layout.views.first().map(|v| v.id.clone());
+        let active_tabs = workspace
+            .layout
+            .windows
+            .first()
+            .map(|w| sync_active_tabs(&w.arrangement, &[], None))
+            .unwrap_or_default();
         let active_link_group = workspace.layout.link_groups.first().map(|g| g.id.clone());
         let interval = read_chart_interval(&workspace).unwrap_or_else(|| "1m".to_owned());
         let has_token = config.token.as_ref().is_some_and(|t| !t.is_empty());
@@ -335,7 +373,9 @@ impl AppState {
             save_blocked,
             theme_mode: ThemeMode::Dark,
             active_view_id,
+            active_tabs,
             active_link_group,
+            workspace_generation: 0,
             interval,
             connection: ConnectionState::Disconnected,
             reconnect_attempt: ReconnectAttempt::Idle,
@@ -801,7 +841,41 @@ impl AppState {
                 self.save_blocked = true;
             }
         }
+        self.workspace_generation = self.workspace_generation.wrapping_add(1);
+        self.active_tabs.clear();
         self.sync_derived_from_workspace();
+    }
+
+    fn sync_active_tabs_for(&mut self, focus_view: Option<&str>) {
+        self.active_tabs = self
+            .workspace
+            .layout
+            .windows
+            .first()
+            .map(|w| sync_active_tabs(&w.arrangement, &self.active_tabs, focus_view))
+            .unwrap_or_default();
+    }
+
+    /// Returns `true` when `instrument` is an instrument of the connected session's selected
+    /// account that the window could bind.
+    pub fn can_bind_instrument(&self, instrument: &str) -> bool {
+        if !matches!(self.connection, ConnectionState::Connected { .. }) {
+            return false;
+        }
+        let Some(selected) = self.selected_account.as_deref() else {
+            return false;
+        };
+        if account_of_instrument(instrument) != Some(selected) {
+            return false;
+        }
+        let Some(account_view) = self.active_account_view() else {
+            return false;
+        };
+        account_view.instruments.items.iter().any(|entry| {
+            entry.path == instrument
+                || kind_symbol_of_instrument(&entry.path)
+                    .is_some_and(|key| canonical_instrument_path(selected, key) == instrument)
+        })
     }
 
     fn sync_derived_from_workspace(&mut self) {
@@ -834,6 +908,7 @@ impl AppState {
         if let Some(iv) = read_chart_interval(&self.workspace) {
             self.interval = iv;
         }
+        self.sync_active_tabs_for(None);
     }
 
     pub fn link_group_symbol(&self, group_id: &str) -> Option<&str> {
@@ -1003,6 +1078,7 @@ impl AppState {
                 };
                 if self.workspace.apply(&ops).is_ok() {
                     self.active_view_id = Some(new_id.clone());
+                    self.sync_active_tabs_for(Some(&new_id));
                     self.mark_dirty(now);
                     outcome.tree_needs_rebuild = true;
                     outcome.focus_view = Some(new_id);
@@ -1298,16 +1374,27 @@ impl AppState {
                     }])
                     .is_ok()
                 {
+                    self.sync_active_tabs_for(None);
                     self.mark_dirty(now);
                 }
             }
 
             Action::FocusView { view_id } => {
                 if let Some(view) = self.workspace.layout.views.iter().find(|v| v.id == view_id) {
-                    self.active_view_id = Some(view_id);
-                    if let Some(group) = &view.link_group {
-                        self.active_link_group = Some(group.clone());
+                    let group = view.link_group.clone();
+                    self.active_view_id = Some(view_id.clone());
+                    if let Some(group) = group {
+                        self.active_link_group = Some(group);
                     }
+                    self.sync_active_tabs_for(Some(&view_id));
+                    outcome.focus_view = Some(view_id);
+                }
+            }
+
+            Action::ActivateTab { view_id } => {
+                if self.workspace.layout.views.iter().any(|v| v.id == view_id) {
+                    self.sync_active_tabs_for(Some(&view_id));
+                    outcome.focus_view = Some(view_id);
                 }
             }
 
@@ -1629,6 +1716,10 @@ impl AppState {
                 self.show_closed_positions = !self.show_closed_positions;
             }
 
+            Action::SetShowClosedPositions(show) => {
+                self.show_closed_positions = show;
+            }
+
             Action::SetOrderFilter(filter) => {
                 self.order_filter = filter;
             }
@@ -1638,6 +1729,156 @@ impl AppState {
                     && let Some(loss) = view.restart_loss.clone()
                 {
                     self.dismissed_restart_loss = Some((view.account.clone(), loss));
+                }
+            }
+
+            Action::ApplyWorkspace { ops } => {
+                if self.is_read_only() {
+                    return outcome;
+                }
+                let prev_arrangement = self
+                    .workspace
+                    .layout
+                    .windows
+                    .first()
+                    .map(|w| w.arrangement.clone());
+                if self.workspace.apply(&ops).is_ok() {
+                    let mut last_added: Option<String> = None;
+                    let mut last_bound_group: Option<String> = None;
+                    for op in &ops {
+                        match op {
+                            WorkspaceOp::AddView { view, .. } => {
+                                last_added = Some(view.id.clone());
+                            }
+                            WorkspaceOp::RemoveView { id } => {
+                                if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                                    targets.views.remove(id);
+                                }
+                            }
+                            WorkspaceOp::SetLinkGroup { id, color: None } => {
+                                if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                                    targets.groups.remove(id);
+                                }
+                            }
+                            WorkspaceOp::Bind {
+                                group: Some(group), ..
+                            } => {
+                                if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                                    targets.groups.remove(group);
+                                }
+                                last_bound_group = Some(group.clone());
+                            }
+                            WorkspaceOp::Bind {
+                                view: Some(view_id),
+                                ..
+                            } => {
+                                if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                                    targets.views.remove(view_id);
+                                }
+                            }
+                            WorkspaceOp::SetView {
+                                id,
+                                link_group: Some(_),
+                                ..
+                            } => {
+                                if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                                    targets.views.remove(id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Some(search) = &self.symbol_search {
+                        let invalid = match &search.target {
+                            SymbolSearchTarget::BindLinkGroup { group_id } => !self
+                                .workspace
+                                .layout
+                                .link_groups
+                                .iter()
+                                .any(|g| g.id == *group_id),
+                            SymbolSearchTarget::BindView { view_id } => !self
+                                .workspace
+                                .layout
+                                .views
+                                .iter()
+                                .any(|v| v.id == *view_id && v.link_group.is_none()),
+                            SymbolSearchTarget::AddToWatchlist { view_id } => !self
+                                .workspace
+                                .layout
+                                .views
+                                .iter()
+                                .any(|v| v.id == *view_id && v.kind == "watchlist"),
+                        };
+                        if invalid {
+                            self.symbol_search = None;
+                        }
+                    }
+
+                    if let Some(added) = last_added
+                        && self.workspace.layout.views.iter().any(|v| v.id == added)
+                    {
+                        self.active_view_id = Some(added.clone());
+                        outcome.focus_view = Some(added);
+                    }
+                    if let Some(group) = last_bound_group
+                        && self
+                            .workspace
+                            .layout
+                            .link_groups
+                            .iter()
+                            .any(|g| g.id == group)
+                    {
+                        self.active_link_group = Some(group);
+                    }
+
+                    self.sync_derived_from_workspace();
+                    if outcome.focus_view.is_some() {
+                        self.sync_active_tabs_for(outcome.focus_view.as_deref());
+                    }
+                    self.mark_dirty(now);
+
+                    let next_arrangement = self
+                        .workspace
+                        .layout
+                        .windows
+                        .first()
+                        .map(|w| &w.arrangement);
+                    if next_arrangement != prev_arrangement.as_ref() {
+                        outcome.tree_needs_rebuild = true;
+                    }
+                }
+            }
+
+            Action::ChartSetRange {
+                view_id,
+                from_ns,
+                to_ns,
+            } => {
+                if self
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .any(|v| v.id == view_id && v.kind == "chart")
+                {
+                    outcome.chart_range = Some(ChartRangeAction::SetRange {
+                        view_id,
+                        from_ns,
+                        to_ns,
+                    });
+                }
+            }
+
+            Action::ChartFollowLatest { view_id } => {
+                if self
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .any(|v| v.id == view_id && v.kind == "chart")
+                {
+                    outcome.chart_range = Some(ChartRangeAction::FollowLatest { view_id });
                 }
             }
         }
@@ -1733,6 +1974,8 @@ impl AppState {
                         self.moved_aside = None;
                         self.workspace_status = WorkspaceStatus::InMemory;
                         self.save_blocked = false;
+                        self.workspace_generation = self.workspace_generation.wrapping_add(1);
+                        self.active_tabs.clear();
                         self.sync_derived_from_workspace();
                     }
                     self.loaded_workspace_owner = Some(owner_key);

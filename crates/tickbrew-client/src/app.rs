@@ -11,11 +11,15 @@ use crate::{
     control::{Channel, ControlMark, ControlOptions, Host},
     gateway::GatewayWorker,
     layout::{
-        arrangement_to_tree, capture_active_views, pane_sizes_from_tree, restore_active_views,
-        stabilize_weights, tree_has_container_in_tabs, tree_to_arrangement_with_prev,
+        activate_view_tab, active_tabs_from_tree, apply_active_tabs, arrangement_to_tree,
+        pane_sizes_from_tree, stabilize_weights, tree_has_container_in_tabs,
+        tree_to_arrangement_with_prev,
     },
     rules::{ViewBuildCounts, ViewCache, interval_ns, required_quote_instruments},
-    state::{Action, AppState, Author, ConnectRequest, ConnectionState, LiveData, WorkspaceStatus},
+    state::{
+        Action, AppState, Author, ChartRangeAction, ConnectRequest, ConnectionState, LiveData,
+        WorkspaceStatus,
+    },
     theme::Theme,
     ui::{self, chart::Charts},
 };
@@ -31,6 +35,8 @@ pub struct TickBrewApp {
     theme_applied: bool,
     initial_connect_sent: bool,
     pending_resize_commit: bool,
+    user_dragging_or_resizing: bool,
+    logic_frames_without_draw: u8,
     /// The control channel, or why there is none; `None` without `--control`.
     control: Option<Result<Channel, String>>,
 }
@@ -46,8 +52,16 @@ impl Host for Window<'_> {
         &self.app.state
     }
 
+    fn charts(&self) -> &Charts {
+        &self.app.charts
+    }
+
     fn panic_close_idle(&self) -> bool {
         matches!(self.app.clx.phase(), Phase::Idle)
+    }
+
+    fn user_dragging_or_resizing(&self) -> bool {
+        self.app.user_dragging_or_resizing
     }
 
     fn apply(&mut self, action: Action, author: &Author) {
@@ -66,7 +80,8 @@ impl TickBrewApp {
 
     pub fn with_state(state: AppState) -> Self {
         let theme = Theme::for_mode(state.theme_mode);
-        let tree = build_tree_from_state(&state);
+        let mut tree = build_tree_from_state(&state);
+        apply_active_tabs(&mut tree, &state.active_tabs);
         Self {
             state,
             theme,
@@ -78,6 +93,8 @@ impl TickBrewApp {
             theme_applied: false,
             initial_connect_sent: false,
             pending_resize_commit: false,
+            user_dragging_or_resizing: false,
+            logic_frames_without_draw: 0,
             control: None,
         }
     }
@@ -184,6 +201,24 @@ impl TickBrewApp {
         }
         if outcome.tree_needs_rebuild {
             self.rebuild_tree(outcome.focus_view.as_deref());
+            self.charts.retain(&self.state.workspace.layout.views);
+        } else if let Some(view_id) = outcome.focus_view.as_deref() {
+            activate_view_tab(&mut self.tree, view_id);
+        }
+        if let Some(chart_range) = outcome.chart_range {
+            self.charts.sync_from_state(&self.state, &self.theme);
+            match chart_range {
+                ChartRangeAction::SetRange {
+                    view_id,
+                    from_ns,
+                    to_ns,
+                } => {
+                    self.charts.set_range(&view_id, from_ns, to_ns);
+                }
+                ChartRangeAction::FollowLatest { view_id } => {
+                    self.charts.follow_latest(&view_id);
+                }
+            }
         }
         if let Some(req) = outcome.connect_request {
             self.start_connect(req, ctx);
@@ -202,9 +237,11 @@ impl TickBrewApp {
     }
 
     fn rebuild_tree(&mut self, focus_view: Option<&str>) {
-        let prev_active = capture_active_views(&self.tree);
         let mut next = build_tree_from_state(&self.state);
-        restore_active_views(&mut next, &prev_active, focus_view);
+        apply_active_tabs(&mut next, &self.state.active_tabs);
+        if let Some(view_id) = focus_view {
+            activate_view_tab(&mut next, view_id);
+        }
         self.tree = next;
     }
 
@@ -347,11 +384,26 @@ impl TickBrewApp {
             }
         }
 
+        // If the window is hidden or unfocused, no drag/resize from an earlier drawn frame can
+        // remain active forever: once a logic pass ran without a following draw pass, clear it.
+        let hidden_or_unfocused = ctx
+            .input(|i| i.viewport().minimized == Some(true) || i.viewport().focused == Some(false));
+        if hidden_or_unfocused || self.logic_frames_without_draw >= 1 {
+            self.user_dragging_or_resizing = false;
+            self.pending_resize_commit = false;
+        }
+        self.logic_frames_without_draw = self.logic_frames_without_draw.saturating_add(1);
+
         self.drain_gateway_events();
         self.sync_and_snapshot_feeds(Instant::now());
+        self.charts.sync_from_state(&self.state, &self.theme);
         self.clx.poll(&self.state, self.worker.as_ref());
         // The queue after them, on a window that is up to date; the save and the watches after it.
         if self.serve_control(ctx) {
+            if self.worker.is_some() {
+                self.sync_and_snapshot_feeds(Instant::now());
+            }
+            self.charts.sync_from_state(&self.state, &self.theme);
             ctx.request_repaint();
         }
 
@@ -366,7 +418,7 @@ impl TickBrewApp {
         }
 
         if let Some(Ok(channel)) = self.control.as_mut() {
-            channel.publish(&self.state);
+            channel.publish(&self.state, &self.charts);
         }
     }
 
@@ -386,6 +438,7 @@ impl TickBrewApp {
 
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.logic_frames_without_draw = 0;
         if !self.theme_applied {
             self.theme.apply_to_egui(&ctx);
             self.theme_applied = true;
@@ -404,6 +457,7 @@ impl TickBrewApp {
         let clx_slot = ui::top_bar::show(ui, &self.state, &self.theme, mark.as_ref(), &mut actions);
         ui::top_bar::show_restart_notice(ui, &self.state, &self.theme, &mut actions);
         ui::status_bar::show(ui, &self.state, &self.theme, &mut actions);
+        let prev_tree_tabs = active_tabs_from_tree(&self.tree);
         let tile_outcome = ui::modules::show(
             ui,
             &mut self.tree,
@@ -447,6 +501,33 @@ impl TickBrewApp {
             self.pending_resize_commit = false;
             self.sync_tree_to_workspace(tile_outcome.dropped_view.as_deref());
         }
+
+        // Any tab activation inside egui_tiles (click, Ctrl+Tab, drag-hover) goes through Action
+        // so state.active_tabs and self.tree never disagree.
+        let after_tree_tabs = active_tabs_from_tree(&self.tree);
+        let tile_dragging = self.tree.dragged_id(&ctx).is_some() && !tile_outcome.tile_dropped;
+        if tile_outcome.tab_selected || after_tree_tabs != prev_tree_tabs {
+            for view_id in &after_tree_tabs {
+                if !self.state.active_tabs.contains(view_id)
+                    && !actions
+                        .iter()
+                        .any(|a| matches!(a, Action::FocusView { view_id: id } if id == view_id))
+                {
+                    if tile_dragging {
+                        actions.push(Action::ActivateTab {
+                            view_id: view_id.clone(),
+                        });
+                    } else {
+                        actions.push(Action::FocusView {
+                            view_id: view_id.clone(),
+                        });
+                    }
+                }
+            }
+            apply_active_tabs(&mut self.tree, &self.state.active_tabs);
+        }
+
+        self.user_dragging_or_resizing = tile_dragging || self.pending_resize_commit;
 
         // What a person changes here is after `run_logic`: another frame tells the watches.
         if (!actions.is_empty() || commit) && self.channel().is_some_and(Channel::has_watches) {

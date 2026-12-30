@@ -18,7 +18,7 @@ use crate::{
         bar_precision, bars_since_text, chart_lines_with_engine, decode_segment, interval_ns,
         stream_banner,
     },
-    state::{AppState, display_symbol},
+    state::{Action, AppState, display_symbol},
     theme::{Theme, ThemeMode},
     ui::tables::{show_centered_message, show_stream_banner},
 };
@@ -37,6 +37,113 @@ impl Charts {
     pub fn retain(&mut self, views: &[View]) {
         self.0
             .retain(|id, _| views.iter().any(|view| view.id == *id));
+    }
+
+    /// Synchronizes every chart pane with `state` without drawing, so hidden windows and control
+    /// channel operations (`read`, `watch`, `set_range`, `follow_latest`) operate on up-to-date bars.
+    pub fn sync_from_state(&mut self, state: &AppState, theme: &Theme) {
+        self.retain(&state.workspace.layout.views);
+        let (tz, _) = state.display_clock();
+        let utc = tz == TimeZone::UTC;
+        let expected_interval = interval_ns(&state.interval);
+        let account = state.selected_account.as_deref();
+        let account_view = state.active_account_view();
+        let engine_lost = state.is_engine_down();
+
+        for view in &state.workspace.layout.views {
+            if view.kind != "chart" {
+                continue;
+            }
+            let Some(instrument) = state.workspace.instrument_of(&view.id) else {
+                self.0.remove(&view.id);
+                continue;
+            };
+            let Some(account) = account else {
+                self.0.remove(&view.id);
+                continue;
+            };
+            let entry = account_view.and_then(|v| {
+                v.instruments
+                    .items
+                    .iter()
+                    .find(|entry| entry.path == instrument)
+            });
+            let absent = account_of_instrument(instrument) != Some(account)
+                || account_view
+                    .is_some_and(|v| v.instruments.status.is_current() && entry.is_none());
+            let Some(bars) = state
+                .active_bars(instrument)
+                .filter(|_| !absent)
+                .filter(|bars| bars.interval_ns == expected_interval)
+                .filter(|bars| !bars.bars.is_empty())
+            else {
+                self.0.remove(&view.id);
+                continue;
+            };
+            let quote_banner = state
+                .active_quotes()
+                .and_then(|q| q.get(instrument))
+                .and_then(|q| stream_banner(&q.status));
+            let bars_old = quote_banner.is_some() || engine_lost;
+            let interval = bars.interval_ns;
+            let slot = self
+                .0
+                .entry(view.id.clone())
+                .and_modify(|slot| {
+                    if slot.instrument != instrument || slot.interval_ns != interval {
+                        slot.instrument = instrument.to_owned();
+                        slot.interval_ns = interval;
+                        let mut pane = ChartPane::new(utc);
+                        pane.set_interval_ns(interval);
+                        slot.pane = pane;
+                    }
+                })
+                .or_insert_with(|| {
+                    let mut pane = ChartPane::new(utc);
+                    pane.set_interval_ns(interval);
+                    Slot {
+                        instrument: instrument.to_owned(),
+                        interval_ns: interval,
+                        pane,
+                    }
+                });
+            slot.pane.sync_bars(&bars.bars, &look(theme, bars_old));
+        }
+    }
+
+    pub fn has_bars(&self, view_id: &str) -> bool {
+        self.0
+            .get(view_id)
+            .and_then(|slot| slot.pane.visible_time_range())
+            .is_some()
+    }
+
+    pub fn visible_range(&self, view_id: &str) -> Option<(u64, u64)> {
+        self.0.get(view_id)?.pane.visible_time_range()
+    }
+
+    pub fn at_latest(&self, view_id: &str) -> Option<bool> {
+        Some(self.0.get(view_id)?.pane.at_latest())
+    }
+
+    pub fn can_set_range(&self, view_id: &str, from_ns: u64, to_ns: u64) -> bool {
+        self.0
+            .get(view_id)
+            .is_some_and(|slot| slot.pane.can_set_visible_time_range(from_ns, to_ns))
+    }
+
+    pub fn set_range(&mut self, view_id: &str, from_ns: u64, to_ns: u64) -> bool {
+        self.0
+            .get_mut(view_id)
+            .is_some_and(|slot| slot.pane.set_visible_time_range(from_ns, to_ns))
+    }
+
+    pub fn follow_latest(&mut self, view_id: &str) -> bool {
+        let Some(slot) = self.0.get_mut(view_id) else {
+            return false;
+        };
+        slot.pane.follow_latest();
+        true
     }
 
     /// The zoom of one chart, in bar slots in sight.
@@ -176,12 +283,13 @@ pub fn show(
     view_id: &str,
     rect: Rect,
     charts: &mut Charts,
+    actions: &mut Vec<Action>,
 ) {
     ui.scope_builder(
         UiBuilder::new().max_rect(rect).id_salt(("chart", view_id)),
         |ui| {
             ui.set_clip_rect(rect.intersect(ui.clip_rect()));
-            show_in(ui, theme, state, view_id, rect, charts);
+            show_in(ui, theme, state, view_id, rect, charts, actions);
         },
     );
 }
@@ -193,6 +301,7 @@ fn show_in(
     view_id: &str,
     rect: Rect,
     charts: &mut Charts,
+    actions: &mut Vec<Action>,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let Some(instrument) = state.workspace.instrument_of(view_id) else {
@@ -352,13 +461,19 @@ fn show_in(
             if slot.instrument != instrument || slot.interval_ns != interval {
                 slot.instrument = instrument.to_owned();
                 slot.interval_ns = interval;
-                slot.pane = ChartPane::new(utc);
+                let mut pane = ChartPane::new(utc);
+                pane.set_interval_ns(interval);
+                slot.pane = pane;
             }
         })
-        .or_insert_with(|| Slot {
-            instrument: instrument.to_owned(),
-            interval_ns: interval,
-            pane: ChartPane::new(utc),
+        .or_insert_with(|| {
+            let mut pane = ChartPane::new(utc);
+            pane.set_interval_ns(interval);
+            Slot {
+                instrument: instrument.to_owned(),
+                interval_ns: interval,
+                pane,
+            }
         });
 
     let BarsView {
@@ -510,7 +625,9 @@ fn show_in(
             theme.colors.text,
         );
         if response.on_hover_text("Scroll to the latest bar").clicked() {
-            slot.pane.follow_latest();
+            actions.push(Action::ChartFollowLatest {
+                view_id: view_id.to_owned(),
+            });
             ui.ctx().request_repaint();
         }
     }
