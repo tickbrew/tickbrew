@@ -96,3 +96,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-29,V4,delicate,batch,claude-sonnet,high,258,8,186,pass,gemini-neon,0,0,2,7bff0c6,includes the corrections of V3 and V5a
 2026-12-29,V5b,bounded,unit,gemini-neon,high,1182,19,,pass,claude-sonnet,0,1,5,ecdc885,
 2026-12-29,V5b,bounded,batch,gemini-neon,high,147,,,pass,orchestrator,0,0,0,d96910d,
+2026-12-29,V4,delicate,batch,gemini-neon,high,252,7,,pass,claude-sonnet,0,0,2,1647c4d,the first seconds after a start (L20); written by the other writer because it was its turn
+2026-12-29,V4,delicate,batch,gemini-neon,high,4,,,pass,orchestrator,0,0,0,671f00b,two margins of tests only
