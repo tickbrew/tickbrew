@@ -21,10 +21,11 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 | V0 | S1 | design: cross review of the contract by the other provider | none | reviewed and corrected (L2, L3) |
 | V1 | S2 | engine: lifeline, signals, `hello`; the shared digest | items 3, 4 | done, Gemini (`c0f1066`) |
 | V2 | S2-S4 | `serve`: engine in a session of its own, stopped in order; find, take back and watch an engine that is not its child | items 3, 4 | done, Sonnet (`258993c`, `2181da0`) |
-| V3 | S4 | `tickbrew engine-stop` | items 3, 4 | written, Sonnet (`9f077ce`); corrections in progress |
+| V3 | S4 | `tickbrew engine-stop` | items 3, 4 | done, Sonnet (`9f077ce`, `909780e`) |
 | V3b | S8 | Gateway: read an order of the previous server by its command | item 3 | done, Gemini (`d79f01c`, `379ff1e`, `6c0b49d`) |
-| V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | pending |
-| V5 | S6, S7 | `tickbrew engine-config`, examples and proofs of the whole | none | pending |
+| V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | written, Sonnet (`1a03459`); review in progress |
+| V5a | S6 | `tickbrew engine-config` and the examples | item 5 | written, Sonnet (`32b5c87`); corrections pending |
+| V5b | S7 | proofs of the whole with the real programs | none | in progress, Gemini |
 | V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | pending |
 
 ## Log
@@ -55,3 +56,8 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
   - Four older tests of `e2e.rs` read an unknown id against an engine that did not answer; they answer now.
 - **L9 (2026-12-29), V3 written and reviewed** (`9f077ce`, Sonnet high). Suite: 1887 passed, 0 failed, Valkey 12 of 12. Review by Neon: 1 blocker, 2 majors, 4 minors, all accepted. The blocker came from the prompt of the orchestrator: a listener that did not say `hello` got SIGTERM when the settings file was held, which proves neither that it is
   that engine nor that it has no server with `--no-spawn-engine`. Now only what said `hello` is signaled (contract, § The Gateway); a frozen engine is named and left to a person.
+- **L10 (2026-12-29), corrections of V3 and V5a** (`909780e`, `32b5c87`, Sonnet high). Suite of both: 1934 passed, 1 failed, Valkey 12 of 12. The failure was an older test of `namespace.rs` that read the order of another account against an engine that did not answer, a change of V3b that was asked for; corrected with V4. Neon: the six corrections of
+  `engine-stop` fixed; of V5a 0 blockers, 2 majors (tests that did not protect the examples) and 3 minors.
+  - The systemd example, run for real by the orchestrator with units of another name: server killed, back in 5 s with the same engine; engine killed, server untouched; both stopped in 112 ms with no process left. systemd tries again every 5 s a configuration that `engine-config` refuses, because its rule for status 2 does not cover `ExecStartPre`: documented there.
+- **L11 (2026-12-29), V4 written** (`1a03459`, Sonnet high, 30 min; Gemini's turn skipped, its window was spent). Suite: 1966 passed, 0 failed, Valkey 12 of 12.
+  - Accepted limit: a server that freezes in the first 5 s after it is ready, before the next question of the guard, is told and not killed, because its last line did not say yet that its engine outlives it.
