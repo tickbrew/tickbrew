@@ -10,6 +10,8 @@ mod settings;
 mod unix_fs;
 
 pub use paths::{ControlPathError, default_record_path, default_settings_path};
+#[cfg(unix)]
+pub use record::LockedRecord;
 pub use record::{
     ControlRecord, RecordEntry, RecordError, RecordEvent, RecordOperation, RecordPath, RecordResult,
 };

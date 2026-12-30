@@ -638,7 +638,7 @@ impl AppState {
         let Some((target_acc, targets)) = self.pending_account_rebind.take() else {
             return;
         };
-        if self.is_read_only() {
+        if self.keeps_its_bindings() {
             return;
         }
         let mut ops =
@@ -708,7 +708,7 @@ impl AppState {
             }
         }
 
-        if !self.is_read_only() {
+        if !self.keeps_its_bindings() {
             let mut ops = Vec::new();
             for (group_id, instrument) in &self.workspace.live.bindings {
                 if account_of_instrument(instrument) == Some(old)
@@ -914,10 +914,15 @@ impl AppState {
             .map(|g| g.color.as_str())
     }
 
-    /// True when the workspace takes no change: it cannot be written, or what changed would never be saved.
+    /// True when the workspace takes no edit: it cannot be written, or what changed would never be saved.
     pub fn is_read_only(&self) -> bool {
-        self.save_blocked
-            || self.workspace.schema > WORKSPACE_SCHEMA
+        self.save_blocked || self.keeps_its_bindings()
+    }
+
+    /// True when the views do not even follow the account that is shown, in memory: the document cannot be written.
+    /// A workspace whose saving is only blocked keeps following it.
+    fn keeps_its_bindings(&self) -> bool {
+        self.workspace.schema > WORKSPACE_SCHEMA
             || self
                 .workspace_file
                 .as_ref()

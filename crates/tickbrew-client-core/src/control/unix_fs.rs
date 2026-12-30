@@ -5,7 +5,7 @@
 
 use std::{
     ffi::OsStr,
-    fs::{DirBuilder, File},
+    fs::{DirBuilder, File, TryLockError},
     io,
     os::{
         fd::{BorrowedFd, OwnedFd},
@@ -199,6 +199,31 @@ pub(crate) fn acquire_private_lock(
     lock_name: &OsStr,
     label: &str,
 ) -> Result<File, FsCheckError> {
+    let file = open_private_lock(dir_fd, lock_name, label)?;
+    lock_file_exclusive(&file).map_err(FsCheckError::Io)?;
+    Ok(file)
+}
+
+/// Like [`acquire_private_lock`], without waiting: `None` while another holds the lock.
+pub(crate) fn try_acquire_private_lock(
+    dir_fd: BorrowedFd<'_>,
+    lock_name: &OsStr,
+    label: &str,
+) -> Result<Option<File>, FsCheckError> {
+    let file = open_private_lock(dir_fd, lock_name, label)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => Ok(None),
+        Err(TryLockError::Error(err)) => Err(FsCheckError::Io(err)),
+    }
+}
+
+fn open_private_lock(
+    dir_fd: BorrowedFd<'_>,
+    lock_name: &OsStr,
+    label: &str,
+) -> Result<File, FsCheckError> {
     let lock_label = format!("{label} lock file");
     let flags =
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
@@ -227,9 +252,7 @@ pub(crate) fn acquire_private_lock(
 
     let stat = fstat(&fd).map_err(|e| FsCheckError::Io(e.into()))?;
     validate_file_stat(&stat, current_uid(), &lock_label).map_err(FsCheckError::Invalid)?;
-    let file = File::from(fd);
-    lock_file_exclusive(&file).map_err(FsCheckError::Io)?;
-    Ok(file)
+    Ok(File::from(fd))
 }
 
 /// Opens or creates a `0600` regular file for read/write append under `dir_fd`, never following symlinks,

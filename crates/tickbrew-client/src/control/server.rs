@@ -105,18 +105,24 @@ pub(super) fn bind(runtime_dir: &Path) -> io::Result<(UnixListener, Socket)> {
     let pid = std::process::id();
     let path = dir.join(format!("client-{pid}.sock"));
     clear_stale(&path)?;
-    let temporary = dir.join(format!(
-        ".tb-{pid}-{}",
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    DirBuilder::new().mode(0o700).create(&temporary)?;
+    // Short names: a socket path is limited to about 108 bytes. One left by another run of this pid is passed over.
+    let temporary = loop {
+        let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = dir.join(format!(".tb-{pid}-{n}"));
+        match DirBuilder::new().mode(0o700).create(&temporary) {
+            Ok(()) => break temporary,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
     let bound = temporary.join("s");
     let made = (|| {
         let listener = UnixListener::bind(&bound)?;
         std::fs::set_permissions(&bound, Permissions::from_mode(0o600))?;
         let meta = std::fs::symlink_metadata(&bound)?;
-        std::fs::hard_link(&bound, &path)?;
         listener.set_nonblocking(true)?;
+        // Last: once the socket is at its name, nothing is left that can fail.
+        std::fs::hard_link(&bound, &path)?;
         let socket = Socket {
             path,
             device: meta.dev(),
@@ -198,15 +204,23 @@ async fn expire(shared: Arc<Shared>) {
 
 /// Wakes the UI thread when the settings change, so that a revoked right closes a watch of an idle window.
 async fn watch_settings(shared: Arc<Shared>) {
-    let mut stamp = SettingsStamp::probe(shared.settings.path());
+    let mut stamp = probe(&shared).await;
     loop {
         tokio::time::sleep(SETTINGS_WATCH).await;
-        let next = SettingsStamp::probe(shared.settings.path());
+        let next = probe(&shared).await;
         if next != stamp {
             stamp = next;
             (shared.wake)();
         }
     }
+}
+
+/// Looks at the settings on a blocking thread: the thread of the sockets waits for no file.
+async fn probe(shared: &Arc<Shared>) -> Option<SettingsStamp> {
+    let shared = Arc::clone(shared);
+    tokio::task::spawn_blocking(move || SettingsStamp::probe(shared.settings.path()))
+        .await
+        .ok()
 }
 
 enum Read {
@@ -240,7 +254,7 @@ async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Read {
 }
 
 fn refused_connection(shared: &Shared, result: RecordResult) {
-    shared.recorder.write(RecordEntry::refusal(
+    shared.recorder.line(RecordEntry::refusal(
         RecordEntry::now_ns(),
         std::process::id(),
         None,
@@ -286,7 +300,13 @@ async fn connection(stream: UnixStream, shared: Arc<Shared>) {
     let mut reader = BufReader::new(read);
     let greeted = tokio::time::timeout(shared.limits.hello, read_line(&mut reader)).await;
     let conn = match greeted {
-        Ok(Read::Line(line)) => greet(&shared, &line),
+        // It reads the settings, so on a blocking thread.
+        Ok(Read::Line(line)) => {
+            let shared = Arc::clone(&shared);
+            tokio::task::spawn_blocking(move || greet(&shared, &line))
+                .await
+                .unwrap_or(Err(RecordResult::SettingsInvalid))
+        }
         _ => Err(RecordResult::Invalid),
     };
     let conn = match conn {
@@ -296,7 +316,7 @@ async fn connection(stream: UnixStream, shared: Arc<Shared>) {
             return;
         }
     };
-    shared.recorder.write(RecordEntry::connection(
+    shared.recorder.line(RecordEntry::connection(
         RecordEntry::now_ns(),
         std::process::id(),
         Some(conn.agent.clone()),
@@ -361,7 +381,7 @@ async fn read_requests(shared: &Shared, conn: &Arc<Conn>, mut reader: BufReader<
 }
 
 fn refused_connection_of(shared: &Shared, conn: &Conn, result: RecordResult) {
-    shared.recorder.write(RecordEntry::refusal(
+    shared.recorder.line(RecordEntry::refusal(
         RecordEntry::now_ns(),
         std::process::id(),
         Some(conn.agent.clone()),

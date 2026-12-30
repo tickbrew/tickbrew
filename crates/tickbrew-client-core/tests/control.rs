@@ -2132,4 +2132,22 @@ mod unix_tests {
         assert_eq!(count_0, 30);
         assert_eq!(count_1, 30);
     }
+
+    #[test]
+    fn the_lock_of_the_record_is_taken_without_waiting_and_a_loss_is_a_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.jsonl");
+        let record = ControlRecord::new(&path);
+        let held = record.try_lock().unwrap().expect("nobody holds it");
+        assert!(record.try_lock().unwrap().is_none(), "somebody holds it");
+        held.append(&RecordEntry::lost(900, 11, 3)).unwrap();
+        // Writing released it.
+        assert!(record.try_lock().unwrap().is_some());
+
+        let line = fs::read_to_string(&path).unwrap();
+        assert!(line.contains(r#""event":"lost""#), "{line}");
+        assert!(line.contains(r#""lost":3"#), "{line}");
+        let parsed: RecordEntry = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(parsed, RecordEntry::lost(900, 11, 3));
+    }
 }

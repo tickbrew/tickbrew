@@ -15,9 +15,13 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use egui::vec2;
@@ -279,6 +283,33 @@ impl Rig {
         }
     }
 
+    /// The record, once everything queued for it is written.
+    fn record(&self) -> Vec<Value> {
+        assert!(self.app.flush_control_record(PATIENCE), "not written");
+        self.dirs.record()
+    }
+
+    /// Takes the lock of the record, as another process would.
+    fn hold_record(&self) -> fs::File {
+        let mut lock = self.dirs.record_path().into_os_string();
+        lock.push(".lock");
+        let held = fs::OpenOptions::new().write(true).open(lock).unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        held
+    }
+
+    /// Counts the frames asked for at once from now on.
+    fn repaints(&self) -> Arc<AtomicUsize> {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        self.ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        asked
+    }
+
     fn selected(&self) -> Option<&str> {
         self.app.state().selected_account.as_deref()
     }
@@ -409,10 +440,7 @@ fn a_socket_that_cannot_be_made_is_said_and_the_client_goes_on() {
 
 #[test]
 fn a_connection_that_does_not_greet_as_it_should_is_closed() {
-    let mut rig = Rig::with_limits(ControlLimits {
-        hello: Duration::from_millis(300),
-        ..ControlLimits::default()
-    });
+    let mut rig = Rig::new();
     let token = rig.dirs.agent("helper", &[]);
     let wrong = "0".repeat(64);
 
@@ -426,12 +454,8 @@ fn a_connection_that_does_not_greet_as_it_should_is_closed() {
         agent.send_raw(&first_line);
         rig.closed(&agent);
     }
-    // No hello at all.
-    let silent = rig.connect();
-    rig.closed(&silent);
-
-    let record = rig.dirs.record();
-    assert_eq!(record.len(), 5);
+    let record = rig.record();
+    assert_eq!(record.len(), 4);
     assert!(record.iter().all(|line| line["event"] == "refusal"
         && line["operation"] == "connect"
         && line["agent"] == Value::Null));
@@ -445,6 +469,21 @@ fn a_connection_that_does_not_greet_as_it_should_is_closed() {
     // Neither token is written.
     let text = fs::read_to_string(rig.dirs.record_path()).unwrap();
     assert!(!text.contains(&token) && !text.contains(&wrong));
+}
+
+#[test]
+fn a_peer_that_never_greets_is_closed() {
+    let mut rig = Rig::with_limits(ControlLimits {
+        hello: Duration::from_millis(300),
+        ..ControlLimits::default()
+    });
+    let silent = rig.connect();
+    rig.closed(&silent);
+
+    let record = rig.record();
+    assert_eq!(record.len(), 1);
+    assert_eq!(record[0]["event"], "refusal");
+    assert_eq!(record[0]["operation"], "connect");
 }
 
 #[test]
@@ -510,7 +549,7 @@ fn an_agent_without_rights_learns_only_what_it_may_do() {
     assert!(refusals.iter().all(|r| *r == forbidden), "{refusals:?}");
     assert_eq!(rig.selected(), Some(SIM_1));
 
-    let record = rig.dirs.record();
+    let record = rig.record();
     assert_eq!(
         record.len(),
         1 + refusals.len(),
@@ -558,7 +597,7 @@ fn selecting_an_account_changes_the_window_and_is_recorded() {
     assert_eq!(rig.selected(), Some(SIM_2));
     assert!(rig.app.state().agent_selected_account());
 
-    let record = rig.dirs.record();
+    let record = rig.record();
     let lines: Vec<Value> = record[1..]
         .iter()
         .map(|line| {
@@ -651,7 +690,7 @@ fn an_exec_that_does_not_fit_the_window_is_a_conflict_and_changes_nothing() {
     assert_eq!(rig.app.state().connection, ConnectionState::Disconnected);
     assert_eq!(rig.app.state().show_connect_form, form);
     assert!(
-        rig.dirs.record()[1..]
+        rig.record()[1..]
             .iter()
             .all(|line| line["event"] == "refusal")
     );
@@ -685,7 +724,7 @@ fn retry_connects_again_only_to_the_server_of_the_token() {
         }
     );
     assert!(!rig.app.state().show_connect_form);
-    let record = rig.dirs.record();
+    let record = rig.record();
     assert_eq!(record.last().unwrap()["operation"], "retry");
     assert_eq!(record.last().unwrap()["rights_used"], json!(["session:x"]));
 }
@@ -787,7 +826,7 @@ fn a_request_the_window_does_not_take_is_withdrawn_and_never_applied() {
     rig.app.run_logic(&rig.ctx);
     assert_eq!(rig.selected(), Some(SIM_1));
 
-    let record = rig.dirs.record();
+    let record = rig.record();
     assert_eq!(record.len(), 2);
     assert_eq!(record[1]["event"], "refusal");
     assert_eq!(record[1]["result"], "unavailable");
@@ -830,10 +869,7 @@ fn settings_that_become_invalid_close_everything() {
         panic!("the window says why: {:?}", rig.app.control_mark());
     };
     assert!(cause.contains("agents"), "{cause}");
-    assert_eq!(
-        rig.dirs.record().last().unwrap()["result"],
-        "settings_invalid"
-    );
+    assert_eq!(rig.record().last().unwrap()["result"], "settings_invalid");
 
     let late = rig.hello(&token);
     rig.closed(&late);
@@ -1008,7 +1044,9 @@ fn there_are_at_most_eight_connections() {
     let gone = agents.pop().unwrap();
     gone.stream.shutdown(std::net::Shutdown::Both).unwrap();
     rig.closed(&gone);
+    let deadline = Instant::now() + PATIENCE;
     let mut again = loop {
+        assert!(Instant::now() < deadline, "the place was not given back");
         let mut agent = rig.hello(&token);
         agent.send(1, "read", "client:/", json!({}));
         let line = rig.line(&agent);
@@ -1041,15 +1079,191 @@ fn a_record_that_is_held_stops_the_exec_and_not_the_window() {
     let token = rig.dirs.agent("helper", EVERYTHING);
     let mut agent = rig.hello(&token);
     rig.wait_agents(1);
-    let mut lock = rig.dirs.record_path().into_os_string();
-    lock.push(".lock");
-    let held = fs::OpenOptions::new().write(true).open(lock).unwrap();
-    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    rig.record();
+    let held = rig.hold_record();
 
     let answer = rig.ask(&mut agent, 1, "exec", SESSION, select(SIM_2));
     assert_eq!(code(&answer), "unavailable", "{answer}");
     assert_eq!(rig.selected(), Some(SIM_1));
     drop(held);
+
+    // What was given up is never written, also once the lock is free, and the next one works.
+    rig.record();
+    let answer = rig.ask(&mut agent, 2, "exec", SESSION, select(SIM_2));
+    assert_eq!(answer["ok"], json!({}), "{answer}");
+    let events: Vec<Value> = rig.record().iter().map(|l| l["event"].clone()).collect();
+    assert_eq!(events, ["connection", "dispatched", "outcome"]);
+}
+
+#[test]
+fn the_socket_thread_waits_for_no_file() {
+    // Longer than the test waits: nothing on the thread of the sockets may wait for the record.
+    let mut rig = Rig::with_limits(ControlLimits {
+        record: PATIENCE * 3,
+        ..ControlLimits::default()
+    });
+    let token = rig.dirs.agent("helper", &[]);
+    let first = rig.hello(&token);
+    rig.wait_agents(1);
+    rig.record();
+    let held = rig.hold_record();
+
+    let mut agent = rig.hello(&token);
+    for id in [1, 2] {
+        // Answered, both a read and a line that is wrong, while the record takes nothing.
+        agent.send(id, "read", "client:/", json!({}));
+        assert_eq!(rig.line(&agent)["id"], id);
+    }
+    agent.send_raw(r#"{"id":3,"op":"write","path":"client:/"}"#);
+    assert_eq!(code(&rig.line(&agent)), "invalid");
+    drop(held);
+    let record = rig.record();
+    let results: Vec<Value> = record.iter().map(|l| l["result"].clone()).collect();
+    assert_eq!(results, ["connected", "connected", "invalid"]);
+    drop(first);
+}
+
+#[test]
+fn a_frame_takes_a_limit_of_requests_and_asks_for_another() {
+    for (limits, left) in [
+        (
+            ControlLimits {
+                frame_requests: 2,
+                frame_time: PATIENCE,
+                ..ControlLimits::default()
+            },
+            3,
+        ),
+        // No time at all: one is still taken.
+        (
+            ControlLimits {
+                frame_time: Duration::ZERO,
+                ..ControlLimits::default()
+            },
+            4,
+        ),
+    ] {
+        let mut rig = Rig::with_limits(limits);
+        let token = rig.dirs.agent("helper", &[]);
+        let mut agent = rig.hello(&token);
+        for id in 1..=5 {
+            agent.send(id, "read", "client:/", json!({}));
+        }
+        rig.wait_queued(5);
+        let asked = rig.repaints();
+        rig.app.run_logic(&rig.ctx);
+        assert_eq!(rig.app.control_queued(), left);
+        assert!(asked.load(Ordering::SeqCst) > 0, "no other frame");
+        for id in 1..=5 {
+            assert_eq!(rig.line(&agent)["id"], id);
+        }
+    }
+}
+
+#[test]
+fn a_change_an_agent_made_asks_for_the_frame_that_follows_it() {
+    let mut rig = Rig::new();
+    let token = rig.dirs.agent("helper", EVERYTHING);
+    let mut agent = rig.hello(&token);
+    rig.wait_agents(1);
+    agent.send(1, "exec", SESSION, select(SIM_2));
+    rig.wait_queued(1);
+    let asked = rig.repaints();
+    rig.app.run_logic(&rig.ctx);
+    assert_eq!(rig.selected(), Some(SIM_2));
+    assert!(asked.load(Ordering::SeqCst) > 0, "no other frame");
+}
+
+#[test]
+fn the_panic_close_is_brought_up_to_date_before_the_queue() {
+    let mut rig = Rig::new();
+    let token = rig.dirs.agent("helper", EVERYTHING);
+    let mut agent = rig.hello(&token);
+    // A confirmation of the first account is on its way when a person selects the other one: the frame gives it up.
+    let other = connected_window(rig.dirs.root.path());
+    rig.app.clx_mut().start(other.state(), None);
+    rig.app.dispatch(Action::SelectAccount(SIM_2.to_owned()));
+    agent.send(1, "exec", SESSION, select(SIM_1));
+    rig.wait_queued(1);
+    rig.app.run_logic(&rig.ctx);
+    let answer = rig.line(&agent);
+    assert_eq!(answer["ok"], json!({}), "{answer}");
+    assert_eq!(rig.selected(), Some(SIM_1));
+}
+
+#[test]
+fn a_watch_sees_what_a_frame_changed_once() {
+    let mut rig = Rig::new();
+    let token = rig.dirs.agent("helper", &[("session", "r--")]);
+    let mut agent = rig.hello(&token);
+    agent.send(1, "watch", SESSION, json!({}));
+    rig.wait_queued(1);
+    // The same frame takes the watch and saves the workspace.
+    rig.app.state_mut().save_debounce = Duration::ZERO;
+    rig.app.dispatch(Action::AddModule {
+        kind: "orders".to_owned(),
+    });
+    rig.app.run_logic(&rig.ctx);
+    assert_eq!(rig.line(&agent)["event"]["workspace"]["save"], "saved");
+    agent.send(2, "read", "client:/", json!({}));
+    assert_eq!(rig.line(&agent)["id"], 2);
+}
+
+#[test]
+fn an_agent_cannot_select_an_account_for_a_workspace_that_takes_no_change() {
+    let mut rig = Rig::new();
+    let token = rig.dirs.agent("helper", EVERYTHING);
+    let mut agent = rig.hello(&token);
+    rig.app.state_mut().save_blocked = true;
+    let before = rig.app.state().workspace.clone();
+
+    let answer = rig.ask(&mut agent, 1, "exec", SESSION, select(SIM_2));
+    assert_eq!(code(&answer), "conflict", "{answer}");
+    assert_eq!(rig.selected(), Some(SIM_1));
+    assert!(!rig.app.state().agent_selected_account());
+    assert!(!rig.app.state().is_pending_account_rebind());
+    assert_eq!(rig.app.state().workspace, before);
+
+    // A person still can.
+    rig.app.dispatch(Action::SelectAccount(SIM_2.to_owned()));
+    assert_eq!(rig.selected(), Some(SIM_2));
+}
+
+#[test]
+fn a_directory_left_by_another_run_does_not_stop_the_socket() {
+    let dirs = Dirs::new();
+    let dir = dirs.root.path().join("run/tickbrew");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    for n in 0..1000 {
+        fs::create_dir(dir.join(format!(".tb-{}-{n}", std::process::id()))).unwrap();
+    }
+    let mut app = connected_window(dirs.root.path());
+    app.start_control(dirs.options(), Arc::new(|| {})).unwrap();
+    assert_ne!(app.control_socket(), None);
+}
+
+#[test]
+fn at_the_end_connections_are_closed_and_the_record_is_written() {
+    let mut rig = Rig::new();
+    let token = rig.dirs.agent("helper", EVERYTHING);
+    let mut agent = rig.hello(&token);
+    agent.send(1, "exec", SESSION, select(SIM_2));
+    rig.wait_queued(1);
+    drop(rig.app);
+
+    // Already there, with nothing left to wait for.
+    let record = rig.dirs.record();
+    assert_eq!(record.len(), 2, "{record:?}");
+    assert_eq!(record[1]["operation"], "select_account");
+    assert_eq!(record[1]["result"], "unavailable");
+    loop {
+        match rig.events.recv_timeout(PATIENCE).expect("still open") {
+            Event::Closed(id) => break assert_eq!(id, agent.id),
+            Event::Wake => {}
+            Event::Line(_, line) => panic!("{line}"),
+        }
+    }
 }
 
 fn window(app: TickBrewApp) -> Harness<'static, TickBrewApp> {

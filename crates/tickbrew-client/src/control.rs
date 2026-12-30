@@ -32,10 +32,14 @@ pub struct ControlLimits {
     pub hello: Duration,
     /// For the UI thread to take a request, after which it is withdrawn and never applied.
     pub request: Duration,
-    /// For a line of the record to be written, after which an `exec` is refused.
+    /// For the `dispatched` line of an `exec` to be written, after which it is refused.
     pub record: Duration,
     /// Events of one watch that may wait for a reader before the watch ends with `lagged`.
     pub watch_backlog: usize,
+    /// Requests the UI thread takes in one frame; what is left asks for another one.
+    pub frame_requests: usize,
+    /// Time after which the UI thread takes no more requests in this frame. It always takes one.
+    pub frame_time: Duration,
 }
 
 impl Default for ControlLimits {
@@ -45,6 +49,8 @@ impl Default for ControlLimits {
             request: Duration::from_secs(5),
             record: Duration::from_secs(1),
             watch_backlog: 256,
+            frame_requests: 16,
+            frame_time: Duration::from_millis(20),
         }
     }
 }
@@ -118,7 +124,11 @@ mod unsupported {
             Err("the control channel is not supported on this system".to_owned())
         }
 
-        pub(crate) fn serve(&mut self, _host: &mut dyn Host) {
+        pub(crate) fn serve(&mut self, _host: &mut dyn Host) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn flush(&self, _limit: std::time::Duration) -> bool {
             match *self {}
         }
 

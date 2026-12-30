@@ -63,6 +63,8 @@ enum Kind {
     Answer(u64),
     /// An event of a watch; the first one answers its request.
     Event(u64),
+    /// The last line of a watch, after which its id is free.
+    Ended(u64),
     /// Belongs to no request that is waited for.
     Other,
 }
@@ -78,15 +80,23 @@ struct Outbox {
     bytes: usize,
     /// Requests whose answer has not been taken by the writer.
     pending: HashSet<u64>,
-    /// Watches that are open or asked for, with the events that wait to be sent.
-    watches: HashMap<u64, usize>,
-    /// The connection is being closed: nothing more is sent on it.
-    closed: bool,
+    /// Watches that are open or asked for, or whose last line waits to be sent.
+    watches: HashMap<u64, Watched>,
+    /// Why the connection was closed: nothing more is taken in, queued, applied or sent on it.
+    closed: Option<RecordResult>,
+}
+
+#[derive(Default)]
+struct Watched {
+    /// Events that wait to be sent.
+    waiting: usize,
+    /// Only its last line is left.
+    ended: bool,
 }
 
 impl Outbox {
     fn push(&mut self, text: String, kind: Kind) {
-        if self.closed {
+        if self.closed.is_some() {
             return;
         }
         self.bytes += text.len();
@@ -119,10 +129,10 @@ impl Conn {
         }
     }
 
-    /// Closes the connection at once; what waits to be sent is dropped.
-    pub(super) fn close(&self) {
+    /// Closes the connection at once; what waits to be sent is dropped. The first reason is the one kept.
+    fn close(&self, result: RecordResult) {
         let mut out = locked(&self.out);
-        out.closed = true;
+        out.closed.get_or_insert(result);
         out.lines.clear();
         out.watches.clear();
         out.bytes = 0;
@@ -130,9 +140,17 @@ impl Conn {
         self.stop.notify_one();
     }
 
-    /// Takes a request in, unless a limit of the connection says no.
+    /// Why the connection was closed, if it was.
+    pub(super) fn closed(&self) -> Option<RecordResult> {
+        locked(&self.out).closed
+    }
+
+    /// Takes a request in, unless the connection is closed or a limit of it says no.
     pub(super) fn admit(&self, id: u64, watch: bool) -> Result<(), Refusal> {
         let mut out = locked(&self.out);
+        if let Some(result) = out.closed {
+            return Err(Refusal::new(result, "the connection is closed"));
+        }
         if out.pending.contains(&id) || out.watches.contains_key(&id) {
             return Err(Refusal::new(RecordResult::Invalid, "the id is in use"));
         }
@@ -146,7 +164,7 @@ impl Conn {
             if out.watches.len() >= MAX_WATCHES {
                 return Err(Refusal::new(RecordResult::RateLimited, "too many watches"));
             }
-            out.watches.insert(id, 0);
+            out.watches.insert(id, Watched::default());
         }
         out.pending.insert(id);
         Ok(())
@@ -180,24 +198,26 @@ impl Conn {
         let text = json!({"id": id, "event": event}).to_string();
         let mut out = locked(&self.out);
         let full = !out.lines.is_empty() && out.bytes + text.len() > MAX_QUEUED_BYTES;
-        let Some(waiting) = out.watches.get_mut(&id) else {
+        let Some(watched) = out.watches.get_mut(&id).filter(|watched| !watched.ended) else {
             return false;
         };
-        if *waiting >= backlog || full {
+        if watched.waiting >= backlog || full {
             drop(out);
             self.end_watch(id, "lagged");
             return false;
         }
-        *waiting += 1;
+        watched.waiting += 1;
         self.send(out, text, Kind::Event(id));
         true
     }
 
     pub(super) fn end_watch(&self, id: u64, reason: &str) {
         let mut out = locked(&self.out);
-        out.watches.remove(&id);
+        if let Some(watched) = out.watches.get_mut(&id) {
+            watched.ended = true;
+        }
         let text = json!({"id": id, "closed": reason}).to_string();
-        self.send(out, text, Kind::Answer(id));
+        self.send(out, text, Kind::Ended(id));
     }
 
     /// The next line to send.
@@ -213,9 +233,13 @@ impl Conn {
                         }
                         Kind::Event(id) => {
                             out.pending.remove(&id);
-                            if let Some(waiting) = out.watches.get_mut(&id) {
-                                *waiting = waiting.saturating_sub(1);
+                            if let Some(watched) = out.watches.get_mut(&id) {
+                                watched.waiting = watched.waiting.saturating_sub(1);
                             }
+                        }
+                        Kind::Ended(id) => {
+                            out.pending.remove(&id);
+                            out.watches.remove(&id);
                         }
                         Kind::Other => {}
                     }
@@ -289,8 +313,17 @@ impl Shared {
         }
     }
 
+    /// Queues a request, unless its connection was closed: that is looked at under the lock of the queue, and a
+    /// connection is closed before its queue is discarded.
     pub(super) fn push(&self, pending: Pending) {
-        locked(&self.queue).push_back(pending);
+        let mut queue = locked(&self.queue);
+        if let Some(result) = pending.conn.closed() {
+            drop(queue);
+            self.record_refusal(&pending.conn, &pending.request, result);
+            return;
+        }
+        queue.push_back(pending);
+        drop(queue);
         self.queued_one.notify_one();
         (self.wake)();
     }
@@ -334,7 +367,7 @@ impl Shared {
             .served()
             .map(|served| tickbrew_client_core::control::required_rights(served.operation))
             .unwrap_or_default();
-        self.recorder.write(RecordEntry::refusal(
+        self.recorder.line(RecordEntry::refusal(
             RecordEntry::now_ns(),
             std::process::id(),
             Some(conn.agent.clone()),
@@ -365,7 +398,7 @@ impl Shared {
 
     /// Ends a connection and whatever it had not been served yet.
     pub(super) fn close(&self, conn: &Arc<Conn>, result: RecordResult) {
-        conn.close();
+        conn.close(result);
         locked(&self.connections).retain(|other| !Arc::ptr_eq(other, conn));
         for pending in self.discard(conn) {
             self.record_refusal(&pending.conn, &pending.request, result);

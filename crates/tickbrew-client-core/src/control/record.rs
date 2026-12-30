@@ -28,6 +28,8 @@ pub enum RecordEvent {
     Refusal,
     Dispatched,
     Outcome,
+    /// Lines that a client could not keep while they waited to be written.
+    Lost,
 }
 
 /// Closed set of recordable control operations (cannot carry bodies or arbitrary strings).
@@ -358,6 +360,9 @@ pub struct RecordEntry {
     pub rights_used: Vec<RequiredRight>,
     /// Result or outcome of the event.
     pub result: RecordResult,
+    /// Of a [`RecordEvent::Lost`] line: how many lines are not in the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<u64>,
 }
 
 impl RecordEntry {
@@ -384,6 +389,7 @@ impl RecordEntry {
             operation: RecordOperation::Connect,
             rights_used: Vec::new(),
             result,
+            lost: None,
         }
     }
 
@@ -405,6 +411,7 @@ impl RecordEntry {
             operation,
             rights_used,
             result,
+            lost: None,
         }
     }
 
@@ -425,6 +432,7 @@ impl RecordEntry {
             operation,
             rights_used,
             result: RecordResult::Dispatched,
+            lost: None,
         }
     }
 
@@ -446,6 +454,24 @@ impl RecordEntry {
             operation,
             rights_used,
             result,
+            lost: None,
+        }
+    }
+}
+
+impl RecordEntry {
+    /// Says that `count` lines of a client are not in the record.
+    pub fn lost(time: u64, client: u32, count: u64) -> Self {
+        Self {
+            time,
+            client,
+            event: RecordEvent::Lost,
+            agent: None,
+            path: None,
+            operation: RecordOperation::Unknown,
+            rights_used: Vec::new(),
+            result: RecordResult::RecordFailed,
+            lost: Some(count),
         }
     }
 }
@@ -490,7 +516,7 @@ impl ControlRecord {
         &self.path
     }
 
-    /// Appends one complete JSON line under a cross-process exclusive lock.
+    /// Appends one complete JSON line under a cross-process exclusive lock, waiting for the lock.
     ///
     /// - Enforces the same directory and file owner/mode/no-link rules as `control.json`.
     /// - If the existing file ends without a trailing `\n` (a line cut by a crash), writes a
@@ -499,32 +525,91 @@ impl ControlRecord {
     ///   the parent directory if newly created) and returns any error so the caller can refuse.
     #[cfg(unix)]
     pub fn append(&self, entry: &RecordEntry) -> Result<(), RecordError> {
-        use std::ffi::OsString;
-        use std::io::{Read, Seek, SeekFrom, Write};
         use std::os::fd::AsFd;
 
-        use super::unix_fs::{
-            acquire_private_lock, ensure_private_dir, open_or_create_private_rw_file,
-        };
-        use crate::workspace_file::{parent_dir, sync_dir_result};
+        use super::unix_fs::acquire_private_lock;
+
+        let (dir_fd, lock_name) = self.open_for_lock()?;
+        let lock = acquire_private_lock(dir_fd.as_fd(), &lock_name, "control record")
+            .map_err(map_fs_err)?;
+        LockedRecord {
+            record: self,
+            dir_fd,
+            _lock: lock,
+        }
+        .append(entry)
+    }
+
+    /// Takes the lock of the record without waiting for it: `None` while another holds it. With the lock held, what
+    /// is left to do is to write.
+    #[cfg(unix)]
+    pub fn try_lock(&self) -> Result<Option<LockedRecord<'_>>, RecordError> {
+        use std::os::fd::AsFd;
+
+        use super::unix_fs::try_acquire_private_lock;
+
+        let (dir_fd, lock_name) = self.open_for_lock()?;
+        let lock = try_acquire_private_lock(dir_fd.as_fd(), &lock_name, "control record")
+            .map_err(map_fs_err)?;
+        Ok(lock.map(|lock| LockedRecord {
+            record: self,
+            dir_fd,
+            _lock: lock,
+        }))
+    }
+
+    /// The directory of the record, checked, and the name of its lock file.
+    #[cfg(unix)]
+    fn open_for_lock(&self) -> Result<(std::os::fd::OwnedFd, std::ffi::OsString), RecordError> {
+        use super::unix_fs::ensure_private_dir;
+        use crate::workspace_file::parent_dir;
 
         let Some(file_name) = self.path.file_name() else {
             return Err(RecordError::Invalid(
                 "control record path must have a file name".to_owned(),
             ));
         };
-        let parent = parent_dir(&self.path);
-
         let (dir_fd, _dir_stat) =
-            ensure_private_dir(parent, "control record").map_err(map_fs_err)?;
-
-        let mut lock_name = OsString::from(file_name);
+            ensure_private_dir(parent_dir(&self.path), "control record").map_err(map_fs_err)?;
+        let mut lock_name = file_name.to_owned();
         lock_name.push(".lock");
-        let _lock = acquire_private_lock(dir_fd.as_fd(), &lock_name, "control record")
-            .map_err(map_fs_err)?;
+        Ok((dir_fd, lock_name))
+    }
+
+    #[cfg(not(unix))]
+    pub fn append(&self, _entry: &RecordEntry) -> Result<(), RecordError> {
+        Err(RecordError::Unsupported)
+    }
+}
+
+/// The record with its lock held.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct LockedRecord<'a> {
+    record: &'a ControlRecord,
+    dir_fd: std::os::fd::OwnedFd,
+    _lock: std::fs::File,
+}
+
+#[cfg(unix)]
+impl LockedRecord<'_> {
+    /// Writes one line and releases the lock, as [`ControlRecord::append`] does.
+    pub fn append(self, entry: &RecordEntry) -> Result<(), RecordError> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::fd::AsFd;
+
+        use super::unix_fs::open_or_create_private_rw_file;
+        use crate::workspace_file::{parent_dir, sync_dir_result};
+
+        let Some(file_name) = self.record.path.file_name() else {
+            return Err(RecordError::Invalid(
+                "control record path must have a file name".to_owned(),
+            ));
+        };
+        let parent = parent_dir(&self.record.path);
 
         let (mut file, stat, created) =
-            open_or_create_private_rw_file(dir_fd.as_fd(), file_name, "control record")
+            open_or_create_private_rw_file(self.dir_fd.as_fd(), file_name, "control record")
                 .map_err(map_fs_err)?;
 
         let needs_leading_newline = if stat.st_size > 0 {
@@ -558,11 +643,6 @@ impl ControlRecord {
         }
 
         Ok(())
-    }
-
-    #[cfg(not(unix))]
-    pub fn append(&self, _entry: &RecordEntry) -> Result<(), RecordError> {
-        Err(RecordError::Unsupported)
     }
 }
 

@@ -3747,3 +3747,47 @@ fn a_read_only_workspace_keeps_its_interval() {
 
     assert_eq!(app.state().interval, before);
 }
+
+/// A workspace that cannot be saved takes no edit, but the views still follow the account that is shown: its new name,
+/// or the account a person selects.
+#[test]
+fn a_workspace_that_cannot_be_saved_still_follows_the_account() {
+    let dir = TempDir::new().unwrap();
+    let mut state = sample_live_state();
+    state.load_workspace_file(dir.path().join("main.json"), "alice");
+    bind_group(&mut state, "EURUSD");
+    state.save_blocked = true;
+    let status = state.workspace_status.clone();
+
+    let renamed = "adapter:/sim/TickBrew/sim/SIM-007";
+    state.follow_account_rename(SIM, renamed, std::time::Instant::now());
+    assert_eq!(
+        state.workspace.live.bindings.get("A"),
+        Some(&format!("{renamed}/instruments/cfd/EURUSD"))
+    );
+
+    let other = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
+    state.dispatch(
+        Action::SelectAccount(other.to_owned()),
+        std::time::Instant::now(),
+    );
+    let mut store = AccountStore::new(other);
+    let instruments: Instruments = serde_json::from_value(json!({
+        "instruments": [{
+            "path": format!("{other}/instruments/cfd/EURUSD"),
+            "symbol": "EURUSD", "kind": "cfd",
+            "quote_currency": "EUR", "price_precision": 5,
+            "tick_size": "0.00001", "size_increment": "1"
+        }]
+    }))
+    .unwrap();
+    store.apply_instruments(Ok(instruments));
+    state.live_data.account_view = Some(store.view());
+    state.apply_pending_rebind_if_ready(std::time::Instant::now());
+    assert_eq!(
+        state.workspace.live.bindings.get("A"),
+        Some(&format!("{other}/instruments/cfd/EURUSD"))
+    );
+    // Only in memory.
+    assert_eq!(state.workspace_status, status);
+}

@@ -120,6 +120,11 @@ impl TickBrewApp {
         self.channel().is_some_and(Channel::clx_allowed)
     }
 
+    /// Waits, at most `limit`, until every line of the record that was queued is written.
+    pub fn flush_control_record(&self, limit: Duration) -> bool {
+        self.channel().is_none_or(|channel| channel.flush(limit))
+    }
+
     /// Requests of agents that wait for the next frame.
     pub fn control_queued(&self) -> usize {
         self.channel().map_or(0, Channel::queued)
@@ -343,11 +348,14 @@ impl TickBrewApp {
         }
 
         self.drain_gateway_events();
-        self.serve_control(ctx);
-        let now = Instant::now();
-        self.sync_and_snapshot_feeds(now);
+        self.sync_and_snapshot_feeds(Instant::now());
         self.clx.poll(&self.state, self.worker.as_ref());
+        // The queue after them, on a window that is up to date; the save and the watches after it.
+        if self.serve_control(ctx) {
+            ctx.request_repaint();
+        }
 
+        let now = Instant::now();
         self.state.poll_autosave(now);
         if let WorkspaceStatus::Dirty { since } = self.state.workspace_status {
             let remaining = self
@@ -362,15 +370,18 @@ impl TickBrewApp {
         }
     }
 
-    fn serve_control(&mut self, ctx: &egui::Context) {
+    /// Serves the queue of the channel; says whether another frame is needed.
+    fn serve_control(&mut self, ctx: &egui::Context) -> bool {
         // Taken out, so that the channel can act on the window it belongs to.
         let Some(mut control) = self.control.take() else {
-            return;
+            return false;
         };
-        if let Ok(channel) = &mut control {
-            channel.serve(&mut Window { app: self, ctx });
-        }
+        let more = match &mut control {
+            Ok(channel) => channel.serve(&mut Window { app: self, ctx }),
+            Err(_) => false,
+        };
         self.control = Some(control);
+        more
     }
 
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
