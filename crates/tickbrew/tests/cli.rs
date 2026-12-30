@@ -962,8 +962,8 @@ fn serve_keeps_running_when_stdout_is_closed() {
     struct Kill(std::process::Child);
     impl Drop for Kill {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            // Its engine outlives a killed server: both are ended.
+            common::kill_server(&mut self.0);
         }
     }
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

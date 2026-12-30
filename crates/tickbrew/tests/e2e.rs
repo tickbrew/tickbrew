@@ -931,7 +931,7 @@ fn gone(pid: u32) -> bool {
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
 #[test]
-fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
+fn supervisor_private_files_no_second_engine_and_one_that_outlives_a_sigkill() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut server = Server::real(None);
     let runtime = server.dir.path().join("rt");
@@ -973,22 +973,20 @@ fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
 
     #[cfg(target_os = "linux")]
     {
-        // SIGKILL of serve: the engine child exits on its own (its stdin pipe closes).
+        // SIGKILL of serve: the engine goes on, though its stdin pipe closed.
         let engines = children_of(server.pid());
         assert_eq!(engines.len(), 1, "{engines:?}");
         let _ = Command::new("kill")
             .args(["-KILL", &server.pid().to_string()])
             .status();
         let _ = server.child.wait();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !gone(engines[0]) {
-            assert!(
-                Instant::now() < deadline,
-                "engine {} survived SIGKILL of serve",
-                engines[0]
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !gone(engines[0]),
+            "engine {} outlives its server",
+            engines[0]
+        );
+        assert!(UnixStream::connect(&socket).is_ok(), "and listens");
     }
 }
 
@@ -1519,8 +1517,7 @@ struct KillOnDrop(std::process::Child);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        kill_server(&mut self.0);
     }
 }
 
@@ -1530,22 +1527,13 @@ fn serve_lock_survives_restart_after_sigkill() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut server = Server::real(None);
     let runtime = server.dir.path().join("rt");
-    // Record the engine child before the kill, and wait until it is gone: the second serve must not race its exit.
+    // The engine outlives the killed serve: the second one takes the locks again and takes it back.
     let engines = children_of(server.pid());
     assert_eq!(engines.len(), 1, "{engines:?}");
     let _ = Command::new("kill")
         .args(["-KILL", &server.pid().to_string()])
         .status();
     let _ = server.child.wait();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !gone(engines[0]) {
-        assert!(
-            Instant::now() < deadline,
-            "engine {} survived SIGKILL of serve",
-            engines[0]
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
     let other = tempfile::tempdir().unwrap();
     let mut again = KillOnDrop(
         Command::new(env!("CARGO_BIN_EXE_tickbrew"))
@@ -1554,9 +1542,21 @@ fn serve_lock_survives_restart_after_sigkill() {
             .arg("--runtime-dir")
             .arg(&runtime)
             .arg("--state-dir")
-            .arg(runtime.join("state"))
+            .arg(server.dir.path().join("state"))
             .arg("--engine-log")
             .arg(other.path().join("engine2.log"))
+            .args(
+                [
+                    "--script",
+                    &format!("SYN={}", server.dir.path().join("script.txt").display()),
+                    "--interval-ms",
+                    "100",
+                    "--command-log",
+                    server.command_log().to_str().unwrap(),
+                ]
+                .iter()
+                .flat_map(|a| ["--engine-arg", a]),
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -1586,6 +1586,11 @@ fn serve_lock_survives_restart_after_sigkill() {
     let status = again.0.wait().unwrap();
     assert_eq!(status.code(), Some(0), "exits 0 on SIGTERM");
     assert!(runtime.join("serve.lock").exists(), "the lock file stays");
+    assert!(
+        !other.path().join("engine2.log").exists(),
+        "no second engine was started"
+    );
+    assert!(gone(engines[0]), "the engine taken back is stopped with it");
 }
 
 /// S2 / AC1: an unknown account id is indistinguishable from another user's account for a caller without
@@ -5379,15 +5384,14 @@ fn serve_settings_survive_restart_and_state_lock_names_the_file() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let log = std::fs::read_to_string(other.path().join("rt/engine.log")).unwrap();
+    // The server waits for whoever holds the file and names it; it starts no engine.
+    let said = String::from_utf8_lossy(&output.stderr);
     assert!(
-        log.contains(state.path().join("account-settings.json").to_str().unwrap()),
-        "{log}"
+        said.contains(state.path().join("account-settings.json").to_str().unwrap()),
+        "{said}"
     );
-    assert!(
-        log.contains("the settings file is in use by another engine"),
-        "{log}"
-    );
+    assert!(said.contains("its settings file is in use"), "{said}");
+    assert!(!other.path().join("rt/engine.log").exists());
     first.terminate();
     let second = Server::start(&args);
     let mut watch = second.ws(SETTINGS, "dev-alice");

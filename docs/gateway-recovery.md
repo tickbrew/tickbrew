@@ -38,7 +38,7 @@ A doubtful case is "any other": trying again in vain costs little, and stopping 
 
 ### Health
 
-A Unix socket, `--health-socket <path>`, by default `<runtime-dir>/health.sock`, mode `0600`. It is opened once the configuration and the directories are known to be good, and right before the engine is started, so a run that
+A Unix socket, `--health-socket <path>`, by default `<runtime-dir>/health.sock`, mode `0600`. It is opened once the configuration and the directories are known to be good, and right before the engine is looked for or started, so a run that
 ends with `2` for them never says `starting`. One that ends with `2` for what is found later, in the engine or its log, can have said it. To each connection it writes one line and closes:
 
     {"state":"starting","pid":4242,"since":1767000000000000000,"doing":"waiting for the engine"}
@@ -46,6 +46,7 @@ ends with `2` for them never says `starting`. One that ends with `2` for what is
 - `state`: `starting`, `ready` (the port is open) or `stopping`. `since`: when it entered that state, integer nanoseconds. `doing` is optional, for people, and carries no path, user, account or argument.
 - It is answered by the same runtime that serves the requests: when that is frozen, there is no answer. That is the whole test of life.
 - `ready` speaks of the Gateway and not of its engine: a server whose engine is starting again is `ready`. The engine has its own resource, `engine:/`.
+- `engine_outlives`: `true`, and there only while the engine of this server is `running` and would go on if the server died or froze, so that one started again takes it back; never while `stopping`, and absent otherwise (see [engine-outlives-gateway.md](engine-outlives-gateway.md)).
 - It reads nothing from the connection, gives no control and is not part of the namespace: it is of the process, for its own user. A client that does not read never holds up the server: the line is
   written without waiting, and the connection is closed.
 - Whoever serves it holds `<path>.lock` for its whole life, also with `--no-spawn-engine`, which takes no other lock (when that file is the `serve.lock` it already holds, that one is enough). Only with the lock in hand is an old socket replaced, and

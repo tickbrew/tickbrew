@@ -122,6 +122,21 @@ pub fn lock_file(path: &Path, busy: impl FnOnce() -> String) -> anyhow::Result<s
     }
 }
 
+/// Whether another process holds the lock of the existing file `path`. A file that is missing or cannot be
+/// opened is not held: whoever needs it next reports why.
+pub fn is_locked(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::INTR) => continue,
+            // Closing the file releases a lock that was free.
+            other => return other == Err(rustix::io::Errno::WOULDBLOCK),
+        }
+    }
+}
+
 /// Lifecycle state reported by the local health socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthState {
@@ -205,8 +220,14 @@ pub fn parse_health_line(line: &str) -> Result<HealthLine, &'static str> {
     })
 }
 
-fn format_line(state: HealthState, pid: u32, since: u64, doing: Option<&str>) -> String {
-    let mut obj = serde_json::Map::with_capacity(4);
+fn format_line(
+    state: HealthState,
+    pid: u32,
+    since: u64,
+    doing: Option<&str>,
+    engine_outlives: bool,
+) -> String {
+    let mut obj = serde_json::Map::with_capacity(5);
     obj.insert(
         "state".into(),
         serde_json::Value::String(state.as_str().into()),
@@ -215,6 +236,10 @@ fn format_line(state: HealthState, pid: u32, since: u64, doing: Option<&str>) ->
     obj.insert("since".into(), serde_json::Value::from(since));
     if let Some(doing) = doing {
         obj.insert("doing".into(), serde_json::Value::String(doing.into()));
+    }
+    // Never while stopping: a server that was asked to stop takes its engine with it.
+    if engine_outlives && state != HealthState::Stopping {
+        obj.insert("engine_outlives".into(), serde_json::Value::Bool(true));
     }
     let mut line = serde_json::Value::Object(obj).to_string();
     line.push('\n');
@@ -241,6 +266,8 @@ pub struct HealthServer {
     pid: u32,
     state: HealthState,
     since: u64,
+    doing: Option<String>,
+    engine_outlives: bool,
     line_tx: watch::Sender<Arc<String>>,
     task: Option<JoinHandle<()>>,
     // Declared last so it drops after `Drop::drop` removes the socket.
@@ -344,7 +371,7 @@ impl HealthServer {
         let pid = std::process::id();
         let state = HealthState::Starting;
         let since = now_ns();
-        let line = Arc::new(format_line(state, pid, since, initial_doing));
+        let line = Arc::new(format_line(state, pid, since, initial_doing, false));
         let (line_tx, line_rx) = watch::channel(line);
         let task = tokio::spawn(serve_loop(listener, line_rx));
 
@@ -354,6 +381,8 @@ impl HealthServer {
             pid,
             state,
             since,
+            doing: initial_doing.map(str::to_owned),
+            engine_outlives: false,
             line_tx,
             task: Some(task),
             _lock: lock,
@@ -362,8 +391,14 @@ impl HealthServer {
 
     /// Updates the optional `doing` text while remaining in the current state (preserving `since`).
     pub fn set_doing(&mut self, doing: Option<&str>) {
-        let line = format_line(self.state, self.pid, self.since, doing);
-        let _ = self.line_tx.send_replace(Arc::new(line));
+        self.doing = doing.map(str::to_owned);
+        self.publish();
+    }
+
+    /// Says, or stops saying, that the engine of this server goes on if the server dies or freezes.
+    pub fn set_engine_outlives(&mut self, engine_outlives: bool) {
+        self.engine_outlives = engine_outlives;
+        self.publish();
     }
 
     /// Transitions to `ready` (the HTTP port is bound).
@@ -381,7 +416,18 @@ impl HealthServer {
             self.state = next;
             self.since = now_ns();
         }
-        let line = format_line(self.state, self.pid, self.since, doing);
+        self.doing = doing.map(str::to_owned);
+        self.publish();
+    }
+
+    fn publish(&self) {
+        let line = format_line(
+            self.state,
+            self.pid,
+            self.since,
+            self.doing.as_deref(),
+            self.engine_outlives,
+        );
         let _ = self.line_tx.send_replace(Arc::new(line));
     }
 
@@ -766,8 +812,26 @@ pub fn main(args: Vec<OsString>) -> i32 {
     }
 }
 
+/// Held by the tests of this library that start a process and by those that take a lock back: between its fork
+/// and its exec a child still holds every lock of its parent.
+#[cfg(test)]
+pub(crate) static FORKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lock_file_that_can_only_be_read_is_still_seen_as_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json.lock");
+        let held = super::lock_file(&path, || "busy".to_owned()).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o400))
+            .unwrap();
+        assert!(super::is_locked(&path));
+        // Unlocked, not only closed: a child of another test may still share the file for a moment.
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::Unlock).unwrap();
+        assert!(!super::is_locked(&path));
+    }
+
     use super::*;
 
     #[test]
@@ -812,6 +876,7 @@ mod tests {
     #[tokio::test]
     async fn health_server_transitions_preserves_since_within_state_and_cleans_up_only_own_socket()
     {
+        let _forks = super::FORKS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let rt = dir.path().join("rt");
         std::fs::create_dir(&rt).unwrap();

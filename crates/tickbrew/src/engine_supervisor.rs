@@ -1,14 +1,24 @@
-//! Engine child supervision: restart policy, log rotation, socket ownership and lifecycle task.
+//! Supervision of the engine: restart policy, log rotation, socket ownership and lifecycle task. The engine
+//! looked after is a child of this process or one that was already running and is taken back.
 
 use std::{
     ffi::OsString,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::Context;
+use rustix::process::{Pid, Signal, kill_process};
+use tickbrew_engine::args::Args;
 use tickbrew_gateway::engine_process::{
     EngineExit, EngineProcess, EngineProcessState, EngineProcessSupervisor, StartRefused,
     StartRequest,
@@ -17,6 +27,18 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
+
+use crate::{
+    health::{is_locked, lock_path_for},
+    process::{Delivery, ForeignProcess},
+};
+
+/// How long an engine asked to stop is waited for before it is killed.
+pub const STOP_LIMIT: Duration = Duration::from_secs(15);
+/// How long a killed engine is waited for before it is told as still running.
+const KILL_LIMIT: Duration = Duration::from_secs(5);
+/// How often an engine that is stopping is looked at.
+const END_POLL: Duration = Duration::from_millis(25);
 
 /// Constant restart backoff and window policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +81,7 @@ const FOREIGN_LISTENER_CAUSE: &str = "another engine is listening on the engine 
 
 /// Path-free cause published when spawning the engine child fails.
 const SPAWN_FAILED_CAUSE: &str = "failed to start engine";
+const SETTINGS_IN_USE_CAUSE: &str = "the settings file of the engine is in use by another process";
 
 /// One recorded engine exit carrying both its wall-clock timestamp (for readers) and monotonic
 /// timestamp (for window accounting, unaffected by wall-clock adjustments).
@@ -237,23 +260,25 @@ pub struct SpawnSpec {
     pub log: PathBuf,
 }
 
-/// The engine child, killed when dropped if it was not already reaped. `_stdin` is the write end of the
-/// child's stdin pipe: when this process dies, even by SIGKILL, the pipe closes and the engine
-/// (`--exit-on-stdin-eof`) exits too.
+/// The engine child. `_stdin` is the write end of the child's stdin pipe: until the engine listens, its end,
+/// also by the death of this process, stops it (`--outlive-parent`); from then on it goes on alone. Dropped
+/// before the server was ready, it is stopped in order; dropped after, it is left running.
 struct EngineChild {
     child: Option<Child>,
     _stdin: Option<std::process::ChildStdin>,
     id: u32,
+    ready: Arc<AtomicBool>,
 }
 
 impl EngineChild {
-    fn new(mut child: Child) -> Self {
+    fn new(mut child: Child, ready: Arc<AtomicBool>) -> Self {
         let id = child.id();
         let stdin = child.stdin.take();
         Self {
             child: Some(child),
             _stdin: stdin,
             id,
+            ready,
         }
     }
 
@@ -273,27 +298,198 @@ impl EngineChild {
         Ok(status)
     }
 
-    /// Kills and reaps the child off the async runtime thread, returning only when it is gone.
-    async fn kill_and_wait(mut self) {
-        self._stdin = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = child.kill();
-                let _ = child.wait();
-            })
-            .await;
+    /// The child is not collected yet, so its number is still its own.
+    fn signal(&self, signal: Signal) -> Delivery {
+        match &self.child {
+            Some(child) => match kill_process(Pid::from_child(child), signal) {
+                Ok(()) => Delivery::Sent,
+                Err(_) => Delivery::NotProven,
+            },
+            None => Delivery::Ended,
         }
     }
 }
 
 impl Drop for EngineChild {
     fn drop(&mut self) {
-        self._stdin = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        // Only reached with a child when the supervisor is torn down: there is no runtime to wait on.
+        if self.ready.load(Ordering::SeqCst) || self.child.is_none() {
+            return;
+        }
+        let _ = self.signal(Signal::TERM);
+        let deadline = Instant::now() + STOP_LIMIT;
+        while Instant::now() < deadline {
+            if !matches!(self.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(END_POLL);
+        }
+        let _ = self.signal(Signal::KILL);
+        let deadline = Instant::now() + KILL_LIMIT;
+        while Instant::now() < deadline && matches!(self.try_wait(), Ok(None)) {
+            std::thread::sleep(END_POLL);
         }
     }
+}
+
+/// The engine that was running when this server started, to be looked after as its own.
+#[derive(Debug)]
+pub struct TakenBack {
+    pub process: ForeignProcess,
+    /// The settings file the engine holds locked for as long as it lives.
+    pub settings_file: PathBuf,
+}
+
+impl TakenBack {
+    /// Whether it has ended, for who looks after it: its handle says so or, without one, nobody listens and
+    /// nobody holds the settings file, or another process listens there.
+    async fn has_ended(&self, socket: &Path) -> bool {
+        if let Some(ended) = self.process.has_ended() {
+            return ended;
+        }
+        match probe_socket(socket).await {
+            SocketProbe::NoListener => !self.holds_settings(),
+            SocketProbe::Connected(Some(pid)) => !peer_pid_matches(Some(pid), self.process.pid()),
+            _ => false,
+        }
+    }
+
+    /// Whether it has ended, for who stops it and has to say so: without a handle another listener proves
+    /// nothing while the settings file is held.
+    async fn has_surely_ended(&self, socket: &Path) -> bool {
+        match self.process.has_ended() {
+            Some(ended) => ended,
+            None => !self.holds_settings() && self.has_ended(socket).await,
+        }
+    }
+
+    fn holds_settings(&self) -> bool {
+        is_locked(&lock_path_for(&self.settings_file))
+    }
+}
+
+/// The engine looked after.
+enum Engine {
+    Child(EngineChild),
+    TakenBack(TakenBack),
+}
+
+impl Engine {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Child(child) => child.id(),
+            Self::TakenBack(engine) => engine.process.pid(),
+        }
+    }
+
+    /// `Some` once it has ended. Only the status of a child can be known.
+    async fn ended(&mut self, socket: &Path) -> Option<Option<ExitStatus>> {
+        match self {
+            Self::Child(child) => child.try_wait().ok().flatten().map(Some),
+            Self::TakenBack(engine) => engine.has_ended(socket).await.then_some(None),
+        }
+    }
+
+    /// Whether the engine that is being stopped is gone.
+    async fn gone(&mut self, socket: &Path) -> bool {
+        match self {
+            Self::Child(_) => self.ended(socket).await.is_some(),
+            Self::TakenBack(engine) => engine.has_surely_ended(socket).await,
+        }
+    }
+
+    async fn ends_within(&mut self, socket: &Path, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            if self.gone(socket).await {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(END_POLL).await;
+        }
+    }
+
+    /// Stops it in order, with SIGTERM, and kills it when it does not end in time and can be told apart.
+    /// Returns the number of the process that is left, if one is; it is then left alone for good.
+    async fn stop(&mut self, socket: &Path) -> Option<u32> {
+        let left = self.try_stop(socket).await;
+        if left.is_some() {
+            self.release();
+        }
+        left
+    }
+
+    async fn try_stop(&mut self, socket: &Path) -> Option<u32> {
+        let pid = self.id();
+        if self.gone(socket).await {
+            return None;
+        }
+        let asked = match self {
+            Self::Child(child) => child.signal(Signal::TERM),
+            Self::TakenBack(engine) => engine.process.terminate().await,
+        };
+        match (asked, &*self) {
+            (Delivery::Ended, _) => return None,
+            // Not signaled and nothing to tell its end by: waiting would be for nothing.
+            (Delivery::NotProven, Self::TakenBack(engine))
+                if engine.process.has_ended().is_none() =>
+            {
+                if self.gone(socket).await {
+                    return None;
+                }
+                eprintln!(
+                    "tickbrew: the engine (process {pid}) is not signaled: nothing proves which process \
+                     has that number now"
+                );
+                return Some(pid);
+            }
+            _ => {}
+        }
+        if self.ends_within(socket, STOP_LIMIT).await {
+            return None;
+        }
+        let limit = STOP_LIMIT.as_secs();
+        let killed = match self {
+            Self::Child(child) => child.signal(Signal::KILL),
+            Self::TakenBack(engine) => engine.process.kill(),
+        };
+        match killed {
+            Delivery::Ended => return None,
+            Delivery::NotProven => {
+                eprintln!(
+                    "tickbrew: the engine (process {pid}) did not stop within {limit} s and is not killed: \
+                     nothing proves which process has that number now"
+                );
+                return Some(pid);
+            }
+            Delivery::Sent => {
+                eprintln!(
+                    "tickbrew: the engine (process {pid}) did not stop within {limit} s; killing it"
+                );
+            }
+        }
+        (!self.ends_within(socket, KILL_LIMIT).await).then_some(pid)
+    }
+
+    /// Leaves it running: nothing more is done to it, also when this value is dropped.
+    fn release(&mut self) {
+        if let Self::Child(child) = self {
+            child.child = None;
+        }
+    }
+}
+
+/// How the supervisor ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// A stop that was asked for ends the engine, whichever it is.
+    Stop,
+    /// The server failed before it was ready: the engine it started is stopped, one taken back is left.
+    FailedStart,
+    /// The server failed after it was ready: nobody asked the engine to stop.
+    Leave,
 }
 
 /// The engine program could not be started. `serve` runs itself as the engine, so this mark, set where it
@@ -313,7 +509,27 @@ impl std::error::Error for ProgramNotStarted {
     }
 }
 
-fn spawn_engine(spec: &SpawnSpec, rotate_log: bool) -> anyhow::Result<(EngineChild, bool)> {
+/// The arguments `tickbrew engine` is started with: what an engine that is taken back is compared with, too.
+pub fn engine_arguments(spec: &SpawnSpec) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = vec![
+        "--socket".into(),
+        spec.socket.clone().into(),
+        "--config".into(),
+        spec.engine_config.clone().into(),
+        "--settings-file".into(),
+        spec.settings_file.clone().into(),
+        "--exit-on-stdin-eof".into(),
+        "--outlive-parent".into(),
+    ];
+    arguments.extend(spec.extra_args.iter().cloned());
+    arguments
+}
+
+fn spawn_engine(
+    spec: &SpawnSpec,
+    rotate_log: bool,
+    ready: Arc<AtomicBool>,
+) -> anyhow::Result<(EngineChild, bool)> {
     let rotated = if rotate_log {
         rotate_engine_log(&spec.log)?
     } else {
@@ -329,22 +545,25 @@ fn spawn_engine(spec: &SpawnSpec, rotate_log: bool) -> anyhow::Result<(EngineChi
     // The log may pre-exist with looser permissions.
     std::fs::set_permissions(&spec.log, std::fs::Permissions::from_mode(0o600))?;
     // NautilusTrader prints a banner and logs to stdout; none of it belongs on the Gateway's terminal.
-    let child = Command::new(&spec.executable)
+    let mut command = Command::new(&spec.executable);
+    command
         .arg("engine")
-        .arg("--socket")
-        .arg(&spec.socket)
-        .arg("--config")
-        .arg(&spec.engine_config)
-        .arg("--settings-file")
-        .arg(&spec.settings_file)
-        .arg("--exit-on-stdin-eof")
-        .args(&spec.extra_args)
+        .args(engine_arguments(spec))
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log_file.try_clone()?))
-        .stderr(Stdio::from(log_file))
-        .spawn()
-        .map_err(ProgramNotStarted)?;
-    Ok((EngineChild::new(child), rotated))
+        .stderr(Stdio::from(log_file));
+    // A session of its own, so that no signal of the terminal, of the guard or of an orphaned group reaches it.
+    // SAFETY: the closure runs between fork and exec and only makes the async-signal-safe setsid system call;
+    // it allocates nothing.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()
+                .map(drop)
+                .map_err(std::io::Error::from)
+        });
+    }
+    let child = command.spawn().map_err(ProgramNotStarted)?;
+    Ok((EngineChild::new(child, ready), rotated))
 }
 
 async fn spawn_engine_async(
@@ -352,11 +571,13 @@ async fn spawn_engine_async(
     rotate_log: bool,
     state_tx: &watch::Sender<EngineProcess>,
     published_exits: Vec<EngineExit>,
+    ready: &Arc<AtomicBool>,
 ) -> anyhow::Result<(EngineChild, bool)> {
+    let ready = Arc::clone(ready);
     let spec = spec.clone();
     let state_tx = state_tx.clone();
     tokio::task::spawn_blocking(move || {
-        let (child, rotated) = spawn_engine(&spec, rotate_log)?;
+        let (child, rotated) = spawn_engine(&spec, rotate_log, ready)?;
         // Publish the child's pid immediately at process start, before it can listen on the socket,
         // so the Gateway link never refuses a fast-starting good engine.
         let _ = state_tx.send_replace(EngineProcess {
@@ -378,12 +599,22 @@ struct Blocked {
     line: String,
 }
 
-/// Starts an engine unless somebody listens on its socket, so there is never a second one. Also returns
-/// the socket file seen before the start.
+/// The settings file the engine holds locked for as long as it lives: the one its arguments name, which the
+/// extra ones may change.
+pub fn effective_settings_file(spec: &SpawnSpec) -> PathBuf {
+    Args::parse(engine_arguments(spec))
+        .ok()
+        .and_then(|args| args.settings_file)
+        .unwrap_or_else(|| spec.settings_file.clone())
+}
+
+/// Starts an engine unless somebody listens on its socket or holds its settings file, so there is never a
+/// second one. Also returns the socket file seen before the start.
 async fn check_and_spawn(
     spec: &SpawnSpec,
     state_tx: &watch::Sender<EngineProcess>,
     published_exits: Vec<EngineExit>,
+    ready: &Arc<AtomicBool>,
 ) -> Result<(EngineChild, bool, Option<FileIdentity>), Blocked> {
     if socket_has_listener(&spec.socket).await {
         return Err(Blocked {
@@ -391,8 +622,19 @@ async fn check_and_spawn(
             line: format!("another engine is listening on {}", spec.socket.display()),
         });
     }
+    // An engine that is still closing, or another one: it would fail, and take the log of the last one with it.
+    let settings_file = effective_settings_file(spec);
+    if is_locked(&lock_path_for(&settings_file)) {
+        return Err(Blocked {
+            cause: SETTINGS_IN_USE_CAUSE,
+            line: format!(
+                "the settings file {} is in use by another process",
+                settings_file.display()
+            ),
+        });
+    }
     let pre_spawn_identity = identity_async(&spec.socket).await;
-    match spawn_engine_async(spec, true, state_tx, published_exits).await {
+    match spawn_engine_async(spec, true, state_tx, published_exits, ready).await {
         Ok((child, rotated)) => Ok((child, rotated, pre_spawn_identity)),
         Err(e) => Err(Blocked {
             cause: SPAWN_FAILED_CAUSE,
@@ -565,43 +807,81 @@ async fn recv_request(requests: &mut Option<mpsc::Receiver<StartRequest>>) -> St
     }
 }
 
-async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow_and_update() {
-        return;
-    }
+/// The way to end, once asked. A supervisor that is gone without saying how failed to start.
+async fn wait_shutdown(rx: &mut watch::Receiver<Option<Ending>>) -> Ending {
     loop {
-        if rx.changed().await.is_err() || *rx.borrow_and_update() {
-            return;
+        if let Some(ending) = *rx.borrow_and_update() {
+            return ending;
+        }
+        if rx.changed().await.is_err() {
+            return Ending::FailedStart;
         }
     }
 }
 
-/// Handle to the single supervisor task that owns the engine child for the life of `serve`.
+/// Asks the task to take the engine as started; it answers with the status of one that ended instead.
+type Confirm = oneshot::Sender<Result<(), Option<ExitStatus>>>;
+
+/// Handle to the single supervisor task that looks after the engine for the life of `serve`.
 pub struct EngineSupervisor {
-    confirm_tx: Option<oneshot::Sender<oneshot::Sender<Result<(), ExitStatus>>>>,
-    shutdown_tx: watch::Sender<bool>,
-    task: Option<JoinHandle<()>>,
+    confirm_tx: Option<oneshot::Sender<Confirm>>,
+    shutdown_tx: watch::Sender<Option<Ending>>,
+    task: Option<JoinHandle<Option<u32>>>,
+    ready: Arc<AtomicBool>,
 }
+
+/// Fires if the engine ends during the initial startup, with its status when it can be known.
+pub type StartupExit = oneshot::Receiver<Option<ExitStatus>>;
 
 impl EngineSupervisor {
     /// Starts the supervisor task and spawns the initial engine child.
     ///
-    /// Returns the supervisor handle and a oneshot that fires if the child exits during initial
+    /// Returns the supervisor handle and a oneshot that fires if the engine ends during initial
     /// startup (before [`Self::confirm_started`] is called).
     pub async fn start(
         spec: SpawnSpec,
         policy: RestartPolicy,
         channels: EngineProcessSupervisor,
-    ) -> anyhow::Result<(Self, oneshot::Receiver<ExitStatus>)> {
+    ) -> anyhow::Result<(Self, StartupExit)> {
+        Self::launch(spec, policy, channels, None).await
+    }
+
+    /// The same supervision over an engine that is already running; nothing is spawned until it ends.
+    pub async fn take_back(
+        spec: SpawnSpec,
+        policy: RestartPolicy,
+        channels: EngineProcessSupervisor,
+        engine: TakenBack,
+    ) -> anyhow::Result<(Self, StartupExit)> {
+        // Published before the Gateway connects: its link accepts only this process.
+        let _ = channels.state.send_replace(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: Some(engine.process.pid()),
+        });
+        Self::launch(spec, policy, channels, Some(engine)).await
+    }
+
+    async fn launch(
+        spec: SpawnSpec,
+        policy: RestartPolicy,
+        channels: EngineProcessSupervisor,
+        taken_back: Option<TakenBack>,
+    ) -> anyhow::Result<(Self, StartupExit)> {
         let (initial_spawn_tx, initial_spawn_rx) = oneshot::channel();
         let (startup_exit_tx, startup_exit_rx) = oneshot::channel();
         let (confirm_tx, confirm_rx) = oneshot::channel();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(None);
+        let ready = Arc::new(AtomicBool::new(false));
 
         let task = tokio::spawn(run_supervisor(
             spec,
             policy,
             channels,
+            taken_back,
+            Arc::clone(&ready),
             initial_spawn_tx,
             startup_exit_tx,
             confirm_rx,
@@ -614,6 +894,7 @@ impl EngineSupervisor {
                     confirm_tx: Some(confirm_tx),
                     shutdown_tx,
                     task: Some(task),
+                    ready,
                 },
                 startup_exit_rx,
             )),
@@ -628,47 +909,76 @@ impl EngineSupervisor {
         }
     }
 
-    /// Confirms that the Gateway finished its initial handshake with the engine child.
+    /// Confirms that the Gateway finished its initial handshake with the engine.
     ///
     /// Transitions the supervisor from initial startup into post-startup supervision, records the
-    /// socket identity, and publishes `running`. Returns `Err(status)` if the child exited right
-    /// after startup.
+    /// socket identity, and publishes `running`. Returns `Err` if the engine ended right after
+    /// startup, with its status when it can be known.
     pub async fn confirm_started(
         &mut self,
-        startup_exit_rx: &mut oneshot::Receiver<ExitStatus>,
+        startup_exit_rx: &mut StartupExit,
     ) -> Result<(), Option<ExitStatus>> {
         let Some(confirm_tx) = self.confirm_tx.take() else {
             return Ok(());
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         if confirm_tx.send(reply_tx).is_err() {
-            return Err(startup_exit_rx.try_recv().ok());
+            return Err(startup_exit_rx.try_recv().ok().flatten());
         }
         match reply_rx.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(status)) => Err(Some(status)),
-            Err(_) => Err(startup_exit_rx.try_recv().ok()),
+            Ok(result) => result,
+            Err(_) => Err(startup_exit_rx.try_recv().ok().flatten()),
         }
     }
 
-    /// Stops the supervisor (no start happens after this), removes the socket if it belongs to our
-    /// child, and kills and reaps any running or starting child before returning.
-    pub async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+    /// The server is ready: from here on only a stop that is asked for ends the engine.
+    pub fn set_ready(&self) {
+        self.ready.store(true, Ordering::SeqCst);
+    }
+
+    /// Stops the supervisor (no start happens after this) and its engine, in order. Returns the number of
+    /// the process that is left, if the engine could not be ended.
+    pub async fn shutdown(self) -> Option<u32> {
+        self.end(Ending::Stop).await
+    }
+
+    /// Stops the supervisor because the server failed: before it was ready the engine it started is stopped
+    /// in order and one taken back is left running; after, either is left running.
+    pub async fn fail(self) -> Option<u32> {
+        let ending = self.ending_of_a_failure();
+        self.end(ending).await
+    }
+
+    fn ending_of_a_failure(&self) -> Ending {
+        if self.ready.load(Ordering::SeqCst) {
+            Ending::Leave
+        } else {
+            Ending::FailedStart
+        }
+    }
+
+    async fn end(mut self, ending: Ending) -> Option<u32> {
+        let _ = self.shutdown_tx.send(Some(ending));
+        match self.task.take() {
+            Some(task) => task.await.ok().flatten(),
+            None => None,
         }
     }
 }
 
 impl Drop for EngineSupervisor {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
+        let ending = self.ending_of_a_failure();
+        self.shutdown_tx.send_if_modified(|asked| {
+            let first = asked.is_none();
+            asked.get_or_insert(ending);
+            first
+        });
     }
 }
 
 enum Phase {
-    Running(EngineChild),
+    Running(Engine),
     Starting {
         child: EngineChild,
         started_at: Instant,
@@ -681,94 +991,119 @@ enum Phase {
     Stopped(Option<Retry>),
 }
 
+/// Ends the engine as `ending` says and removes its socket if it left it behind. Returns the number of the
+/// process that could not be ended.
 async fn shutdown_cleanup(
     spec: &SpawnSpec,
     socket_identity: Option<FileIdentity>,
-    child: Option<EngineChild>,
-) {
+    engine: Option<Engine>,
+    ending: Ending,
+) -> Option<u32> {
     let current_id = identity_async(&spec.socket).await;
-    if let Some(mut child) = child {
-        let owns_socket = (socket_identity.is_some() && current_id == socket_identity)
-            || (child.try_wait().ok().flatten().is_none()
-                && probe_matches_child(&probe_socket(&spec.socket).await, child.id()));
-        if owns_socket {
-            remove_file_async(&spec.socket).await;
+    match engine {
+        Some(mut engine)
+            if ending == Ending::Leave
+                || (ending == Ending::FailedStart && matches!(engine, Engine::TakenBack(_))) =>
+        {
+            engine.release();
+            None
         }
-        child.kill_and_wait().await;
-    } else if socket_identity.is_some()
-        && current_id == socket_identity
-        && matches!(probe_socket(&spec.socket).await, SocketProbe::NoListener)
-    {
-        remove_file_async(&spec.socket).await;
+        Some(mut engine) => {
+            let owns_socket = (socket_identity.is_some() && current_id == socket_identity)
+                || (engine.ended(&spec.socket).await.is_none()
+                    && probe_matches_child(&probe_socket(&spec.socket).await, engine.id()));
+            let left = engine.stop(&spec.socket).await;
+            // An engine that stops in order removes its socket; one that was killed leaves it.
+            if left.is_none()
+                && owns_socket
+                && identity_async(&spec.socket).await == current_id
+                && matches!(probe_socket(&spec.socket).await, SocketProbe::NoListener)
+            {
+                remove_file_async(&spec.socket).await;
+            }
+            left
+        }
+        None => {
+            if socket_identity.is_some()
+                && current_id == socket_identity
+                && matches!(probe_socket(&spec.socket).await, SocketProbe::NoListener)
+            {
+                remove_file_async(&spec.socket).await;
+            }
+            None
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_supervisor(
     spec: SpawnSpec,
     policy: RestartPolicy,
     channels: EngineProcessSupervisor,
+    taken_back: Option<TakenBack>,
+    ready: Arc<AtomicBool>,
     initial_spawn_tx: oneshot::Sender<anyhow::Result<()>>,
-    startup_exit_tx: oneshot::Sender<ExitStatus>,
-    mut confirm_rx: oneshot::Receiver<oneshot::Sender<Result<(), ExitStatus>>>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
+    startup_exit_tx: oneshot::Sender<Option<ExitStatus>>,
+    mut confirm_rx: oneshot::Receiver<Confirm>,
+    mut shutdown_rx: watch::Receiver<Option<Ending>>,
+) -> Option<u32> {
     let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
     let state_tx = channels.state;
     let mut requests = Some(channels.requests);
 
-    let mut initial_child = match spawn_engine_async(&spec, false, &state_tx, Vec::new()).await {
-        Ok((child, _)) => {
-            let _ = initial_spawn_tx.send(Ok(()));
-            child
-        }
-        Err(e) => {
-            let _ = initial_spawn_tx.send(Err(e));
-            return;
-        }
+    let mut initial = match taken_back {
+        Some(engine) => Engine::TakenBack(engine),
+        None => match spawn_engine_async(&spec, true, &state_tx, Vec::new(), &ready).await {
+            Ok((child, _)) => Engine::Child(child),
+            Err(e) => {
+                let _ = initial_spawn_tx.send(Err(e));
+                return None;
+            }
+        },
     };
+    let _ = initial_spawn_tx.send(Ok(()));
 
     let mut socket_identity: Option<FileIdentity> = None;
 
     // Phase 1: initial startup. An exit here ends `serve` with today's messages (no restart).
     let mut phase = loop {
-        if let Ok(Some(status)) = initial_child.try_wait() {
+        if let Some(status) = initial.ended(&spec.socket).await {
             let _ = startup_exit_tx.send(status);
-            return;
+            return None;
         }
         tokio::select! {
             biased;
-            () = wait_shutdown(&mut shutdown_rx) => {
-                shutdown_cleanup(&spec, socket_identity, Some(initial_child)).await;
-                return;
+            ending = wait_shutdown(&mut shutdown_rx) => {
+                return shutdown_cleanup(&spec, socket_identity, Some(initial), ending).await;
             }
             confirm = &mut confirm_rx => {
                 match confirm {
                     Ok(reply) => {
-                        if let Ok(Some(status)) = initial_child.try_wait() {
+                        if let Some(status) = initial.ended(&spec.socket).await {
                             let _ = reply.send(Err(status));
-                            return;
+                            return None;
                         }
-                        if probe_matches_child(&probe_socket(&spec.socket).await, initial_child.id())
+                        if probe_matches_child(&probe_socket(&spec.socket).await, initial.id())
                         {
                             socket_identity = identity_async(&spec.socket).await;
                         }
-                        if let Ok(Some(status)) = initial_child.try_wait() {
+                        if let Some(status) = initial.ended(&spec.socket).await {
                             let _ = reply.send(Err(status));
-                            return;
+                            return None;
                         }
                         let _ = state_tx.send_replace(EngineProcess {
                             state: EngineProcessState::Running,
                             cause: None,
                             exits: Vec::new(),
                             next_start_at: None,
-                            pid: Some(initial_child.id()),
+                            pid: Some(initial.id()),
                         });
                         let _ = reply.send(Ok(()));
-                        break Phase::Running(initial_child);
+                        break Phase::Running(initial);
                     }
                     Err(_) => {
-                        shutdown_cleanup(&spec, socket_identity, Some(initial_child)).await;
-                        return;
+                        let ending = wait_shutdown(&mut shutdown_rx).await;
+                        return shutdown_cleanup(&spec, socket_identity, Some(initial), ending).await;
                     }
                 }
             }
@@ -785,13 +1120,16 @@ async fn run_supervisor(
     // Cause of the last blocked start already printed; cleared when an engine is started.
     let mut told: Option<&'static str> = None;
 
-    let handle_exit = |status: ExitStatus,
+    let handle_exit = |status: Option<ExitStatus>,
                        exits: &mut Vec<RecordedExit>,
                        state_tx: &watch::Sender<EngineProcess>|
      -> Phase {
         let now_mono = Instant::now();
         let now_wall = now_ns();
-        let exit = exit_from_status(now_wall, status);
+        let exit = match status {
+            Some(status) => exit_from_status(now_wall, status),
+            None => EngineExit::unknown(now_wall),
+        };
         eprintln!(
             "tickbrew: engine exited ({}); see {}",
             exit.status,
@@ -831,26 +1169,26 @@ async fn run_supervisor(
     };
 
     loop {
-        if *shutdown_rx.borrow_and_update() {
-            let child = match phase {
-                Phase::Running(c) | Phase::Starting { child: c, .. } => Some(c),
+        let asked = *shutdown_rx.borrow_and_update();
+        if let Some(ending) = asked {
+            let engine = match phase {
+                Phase::Running(engine) => Some(engine),
+                Phase::Starting { child, .. } => Some(Engine::Child(child)),
                 Phase::Waiting(_) | Phase::Stopped(_) => None,
             };
-            shutdown_cleanup(&spec, socket_identity, child).await;
-            return;
+            return shutdown_cleanup(&spec, socket_identity, engine, ending).await;
         }
 
         phase = match phase {
-            Phase::Running(mut child) => loop {
-                if let Ok(Some(status)) = child.try_wait() {
-                    drop(child);
+            Phase::Running(mut engine) => loop {
+                if let Some(status) = engine.ended(&spec.socket).await {
+                    drop(engine);
                     break handle_exit(status, &mut exits, &state_tx);
                 }
                 tokio::select! {
                     biased;
-                    () = wait_shutdown(&mut shutdown_rx) => {
-                        shutdown_cleanup(&spec, socket_identity, Some(child)).await;
-                        return;
+                    ending = wait_shutdown(&mut shutdown_rx) => {
+                        return shutdown_cleanup(&spec, socket_identity, Some(engine), ending).await;
                     }
                     req = recv_request(&mut requests) => {
                         req.respond(Err(StartRefused::new("engine is already running")));
@@ -869,7 +1207,7 @@ async fn run_supervisor(
             } => loop {
                 if let Ok(Some(status)) = child.try_wait() {
                     drop(child);
-                    break handle_exit(status, &mut exits, &state_tx);
+                    break handle_exit(Some(status), &mut exits, &state_tx);
                 }
                 let current_id = identity_async(&spec.socket).await;
                 if current_id.is_none() {
@@ -885,7 +1223,7 @@ async fn run_supervisor(
                         if probe_matches_child(&probe, child.id()) {
                             if let Ok(Some(status)) = child.try_wait() {
                                 drop(child);
-                                break handle_exit(status, &mut exits, &state_tx);
+                                break handle_exit(Some(status), &mut exits, &state_tx);
                             }
                             socket_identity = current_id;
                             let _ = state_tx.send_replace(EngineProcess {
@@ -896,7 +1234,7 @@ async fn run_supervisor(
                                 pid: Some(child.id()),
                             });
                             eprintln!("tickbrew: engine listening on {}", spec.socket.display());
-                            break Phase::Running(child);
+                            break Phase::Running(Engine::Child(child));
                         } else if matches!(probe, SocketProbe::BusyListener) {
                             busy_probe_retry =
                                 current_id.map(|id| (id, Instant::now() + BUSY_PROBE_RETRY));
@@ -921,9 +1259,9 @@ async fn run_supervisor(
                 }
                 tokio::select! {
                     biased;
-                    () = wait_shutdown(&mut shutdown_rx) => {
-                        shutdown_cleanup(&spec, socket_identity, Some(child)).await;
-                        return;
+                    ending = wait_shutdown(&mut shutdown_rx) => {
+                        let engine = Some(Engine::Child(child));
+                        return shutdown_cleanup(&spec, socket_identity, engine, ending).await;
                     }
                     req = recv_request(&mut requests) => {
                         req.respond(Err(StartRefused::new("engine is already starting")));
@@ -939,9 +1277,8 @@ async fn run_supervisor(
                 loop {
                     tokio::select! {
                         biased;
-                        () = wait_shutdown(&mut shutdown_rx) => {
-                            shutdown_cleanup(&spec, socket_identity, None).await;
-                            return;
+                        ending = wait_shutdown(&mut shutdown_rx) => {
+                            return shutdown_cleanup(&spec, socket_identity, None, ending).await;
                         }
                         () = &mut sleep => break,
                         req = recv_request(&mut requests) => {
@@ -949,16 +1286,16 @@ async fn run_supervisor(
                         }
                     }
                 }
-                if *shutdown_rx.borrow_and_update() {
-                    shutdown_cleanup(&spec, socket_identity, None).await;
-                    return;
+                let asked = *shutdown_rx.borrow_and_update();
+                if let Some(ending) = asked {
+                    return shutdown_cleanup(&spec, socket_identity, None, ending).await;
                 }
                 let published_exits = active_exits(&policy, &mut exits, Instant::now());
-                let started = check_and_spawn(&spec, &state_tx, published_exits).await;
-                if *shutdown_rx.borrow_and_update() {
-                    let child = started.ok().map(|(child, ..)| child);
-                    shutdown_cleanup(&spec, socket_identity, child).await;
-                    return;
+                let started = check_and_spawn(&spec, &state_tx, published_exits, &ready).await;
+                let asked = *shutdown_rx.borrow_and_update();
+                if let Some(ending) = asked {
+                    let engine = started.ok().map(|(child, ..)| Engine::Child(child));
+                    return shutdown_cleanup(&spec, socket_identity, engine, ending).await;
                 }
                 match started {
                     Ok((child, rotated, pre_spawn_identity)) => {
@@ -984,24 +1321,23 @@ async fn run_supervisor(
             Phase::Stopped(mut retry) => loop {
                 tokio::select! {
                     biased;
-                    () = wait_shutdown(&mut shutdown_rx) => {
-                        shutdown_cleanup(&spec, socket_identity, None).await;
-                        return;
+                    ending = wait_shutdown(&mut shutdown_rx) => {
+                        return shutdown_cleanup(&spec, socket_identity, None, ending).await;
                     }
                     // The same check and start as after a wait.
                     () = wait_retry(retry) => break Phase::Waiting(Duration::ZERO),
                     req = recv_request(&mut requests) => {
-                        if *shutdown_rx.borrow_and_update() {
+                        let asked = *shutdown_rx.borrow_and_update();
+                        if let Some(ending) = asked {
                             req.respond(Err(StartRefused::new("engine supervisor is stopping")));
-                            shutdown_cleanup(&spec, socket_identity, None).await;
-                            return;
+                            return shutdown_cleanup(&spec, socket_identity, None, ending).await;
                         }
-                        let started = check_and_spawn(&spec, &state_tx, Vec::new()).await;
-                        if *shutdown_rx.borrow_and_update() {
+                        let started = check_and_spawn(&spec, &state_tx, Vec::new(), &ready).await;
+                        let asked = *shutdown_rx.borrow_and_update();
+                        if let Some(ending) = asked {
                             req.respond(Err(StartRefused::new("engine supervisor is stopping")));
-                            let child = started.ok().map(|(child, ..)| child);
-                            shutdown_cleanup(&spec, socket_identity, child).await;
-                            return;
+                            let engine = started.ok().map(|(child, ..)| Engine::Child(child));
+                            return shutdown_cleanup(&spec, socket_identity, engine, ending).await;
                         }
                         match started {
                             Ok((child, rotated, pre_spawn_identity)) => {
@@ -1388,6 +1724,7 @@ mod tests {
 
     #[test]
     fn failed_spawn_after_rotation_preserves_exit_cause_across_retries() {
+        let _forks = crate::health::FORKS.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("engine.log");
         let prev = previous_log_path(&log);
@@ -1402,13 +1739,13 @@ mod tests {
             log: log.clone(),
         };
 
-        assert!(spawn_engine(&bad_spec, true).is_err());
+        assert!(spawn_engine(&bad_spec, true, Arc::default()).is_err());
         assert_eq!(
             std::fs::read_to_string(&prev).unwrap(),
             "exit cause from crashed engine\n"
         );
         // A second failed start must not overwrite <log>.1 with the empty log left by the first.
-        assert!(spawn_engine(&bad_spec, true).is_err());
+        assert!(spawn_engine(&bad_spec, true, Arc::default()).is_err());
         assert_eq!(
             std::fs::read_to_string(&prev).unwrap(),
             "exit cause from crashed engine\n"
@@ -1436,5 +1773,56 @@ mod tests {
             &SocketProbe::Connected(Some(1234)),
             1234
         ));
+    }
+
+    // Neither test starts a process: between its fork and its exec a child holds every lock of this one, and
+    // other tests here are measuring locks.
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn without_a_handle_another_listener_does_not_end_a_stop_while_the_settings_are_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        // This test listens there, not the process whose number is held: that of init, which is never signaled
+        // without proof, nor could be.
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let settings_file = dir.path().join("settings.json");
+        let lock = std::fs::File::create(lock_path_for(&settings_file)).unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let mut engine = Engine::TakenBack(TakenBack {
+            process: ForeignProcess::without_handle(&socket, Pid::INIT),
+            settings_file,
+        });
+
+        assert!(
+            engine.ended(&socket).await.is_some(),
+            "for the watch, another process listening is its end"
+        );
+        let asked = Instant::now();
+        assert_eq!(engine.stop(&socket).await, Some(1), "not proven");
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "nothing to wait for"
+        );
+
+        // Unlocked, not only closed: a child of another test may still share the file for a moment.
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
+        assert_eq!(engine.stop(&socket).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_child_that_already_ended_is_not_waited_for_nor_left_behind_when_it_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        // As it is once its status has been collected.
+        let mut engine = Engine::Child(EngineChild {
+            child: None,
+            _stdin: None,
+            id: 1,
+            ready: Arc::new(AtomicBool::new(false)),
+        });
+
+        let asked = Instant::now();
+        assert_eq!(engine.stop(&dir.path().join("engine.sock")).await, None);
+        assert!(asked.elapsed() < Duration::from_secs(5));
     }
 }

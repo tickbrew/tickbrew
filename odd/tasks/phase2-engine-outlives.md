@@ -20,9 +20,9 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 | --- | --- | --- | --- | --- |
 | V0 | S1 | design: cross review of the contract by the other provider | none | reviewed and corrected (L2, L3) |
 | V1 | S2 | engine: lifeline, signals, `hello`; the shared digest | items 3, 4 | done, Gemini (`c0f1066`) |
-| V2 | S2-S4 | `serve`: engine in a session of its own, stopped in order; find, take back and watch an engine that is not its child | items 3, 4 | in progress, Sonnet |
+| V2 | S2-S4 | `serve`: engine in a session of its own, stopped in order; find, take back and watch an engine that is not its child | items 3, 4 | done, Sonnet (`258993c`, `2181da0`) |
 | V3 | S4 | `tickbrew engine-stop` | items 3, 4 | pending |
-| V3b | S8 | Gateway: read an order of the previous server by its command | item 3 | pending |
+| V3b | S8 | Gateway: read an order of the previous server by its command | item 3 | in progress, Gemini |
 | V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | pending |
 | V5 | S6, S7 | `tickbrew engine-config`, examples and proofs of the whole | none | pending |
 | V6 | S1-S8 | cross reviews, verifier, session of the maintainer | items 3, 4 | pending |
@@ -41,3 +41,11 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
   - The correction made a stop during the reading of the files end with `0` even with a wrong configuration, because its prompt asked for "at once"; two older tests showed it in the suite. Now the engine waits 1 s at most for that reading: an error keeps its status, a blocked one ends with `0`.
   - The two correction batches were read by the orchestrator and run, without another cross review. Suite: passed 1843 failed 0, Valkey 11 of 11, clippy and fmt clean.
   - Accepted limit: that the settings lock is held between the return of `run` and the end of the process is proven inside the process, not from outside.
+- **L6 (2026-12-29), V2 written and reviewed** (`258993c`, Sonnet high). Suite: 1865 passed, 0 failed, Valkey 11 of 11, clippy and fmt clean, and no engine left behind. Review by Neon: 1 blocker, 2 majors, 4 minors, all accepted and back with the writer in one batch: a stop before `ready` could hang when the engine did not die;
+  a restart did not look at the lock of the settings file; the digest compared raw paths; and the rest in tests and messages. With them goes an older race of the engine, which said `busy` for an instant after a client had left.
+  - A stop asked while the server still looks for an engine leaves that engine as it was, because it was not taken back yet, and says how to end it.
+  - The surfaces of the prompt lacked `crates/tickbrew/src/lib.rs` and `tests/cli.rs`; added by the orchestrator. V3b goes at the same time on Gemini, in files that V2 does not touch; its first launch stopped, writing nothing, because `settings.rs` of the Gateway was missing in its surfaces.
+- **L7 (2026-12-29), V2 corrected** (`2181da0`, Sonnet high, 24 min). Suite: 1872 passed, 0 failed, Valkey 11 of 11, clippy and fmt clean, no engine left. Recheck by Neon of the blocker and the 2 majors only: the three fixed; 1 new minor (a symbolic link to `engine-config.json` is
+  compared by its own name), given to the writer of V3, who works in the same file.
+  - Without a test of its own, said by the writer: a child that survives SIGKILL, a passing I/O error of the path of the settings file, and a process that ends right before the kill.
+  - The tests of `crates/tickbrew` that start processes take turns (`FORKS`): `--lib` failed 41 of 200 runs before and 0 of 400 after.

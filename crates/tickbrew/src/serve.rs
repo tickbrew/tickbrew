@@ -1,26 +1,45 @@
-//! `tickbrew serve`: the Gateway, plus the engine as a supervised child process.
+//! `tickbrew serve`: the Gateway, plus the engine it supervises. The engine outlives a server that dies or
+//! freezes, and the next server takes it back (`docs/engine-outlives-gateway.md`).
 
 use std::{
     ffi::OsString,
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, anyhow, bail};
 use tickbrew::{
     engine_supervisor::{
-        DEFAULT_POLICY, EngineSupervisor, ProgramNotStarted, SpawnSpec, socket_has_listener,
+        DEFAULT_POLICY, EngineSupervisor, ProgramNotStarted, SpawnSpec, TakenBack,
+        effective_settings_file, engine_arguments, socket_has_listener,
     },
     health::{
         DEFAULT_HEALTH_SOCKET_NAME, HealthOpenError, HealthServer, default_runtime_dir,
-        find_io_error, is_permanent_io_error, lock_file, lock_path_for, parent_of, resolve_path,
+        find_io_error, is_locked, is_permanent_io_error, lock_file, lock_path_for, parent_of,
+        resolve_path,
     },
+    process::{ForeignProcess, HoldError},
 };
+use tickbrew_engine::{args::Args, identity::config_digest};
 use tickbrew_gateway::{
     config::Config,
     engine_process::{self, EngineProcess, EngineProcessState},
+    link::{EngineIdentity, Greeting, read_greeting},
 };
+use tokio::{
+    io::{AsyncWriteExt, BufReader},
+    net::UnixStream,
+    time::Instant,
+};
+
+/// How long an engine that is starting, closing or busy with another client is waited for.
+const ENGINE_WAIT: Duration = Duration::from_secs(15);
+/// How long a listener on the engine socket has to say `hello`.
+const HELLO_WAIT: Duration = Duration::from_secs(5);
+/// Between two looks at an engine that is waited for.
+const SEARCH_PAUSE: Duration = Duration::from_millis(100);
 
 const USAGE: &str =
     "usage: tickbrew serve [--listen <addr>] [--static-dir <dir>] [--config <file>]
@@ -33,15 +52,19 @@ const USAGE: &str =
                           (alice and bob, SIM-001 and SIM-002, SYN); the engine is started with the
                           accounts, instruments and optional ctrader and cache_database settings
                           (<runtime-dir>/engine-config.json, never users)
-  --engine-arg <arg>      extra argument for the engine child (repeatable)
+  --engine-arg <arg>      extra argument for the engine (repeatable)
   --state-dir <dir>       persistent engine state (default $XDG_STATE_HOME/tickbrew or $HOME/.local/state/tickbrew)
   --runtime-dir <dir>     private directory for the engine socket, health socket and log
-  --engine-log <file>     where the child's stdout and stderr go (default <runtime-dir>/engine.log;
-                          previous run kept as <file>.1 on restart)
+  --engine-log <file>     where the engine's stdout and stderr go (default <runtime-dir>/engine.log;
+                          previous run kept as <file>.1 when a new engine is started)
   --health-socket <path>  health socket (default <runtime-dir>/health.sock)
   --engine-socket <path>  engine socket (default <runtime-dir>/engine.sock)
   --no-spawn-engine       connect to an engine started elsewhere; needs --engine-socket
-                          (and its own --health-socket if sharing --runtime-dir)";
+                          (and its own --health-socket if sharing --runtime-dir)
+
+The engine outlives a server that dies or freezes: the next serve on the same directories takes it back when
+its version and configuration are the ones asked for, and ends with 2 when they are not. SIGTERM or SIGINT
+stops the server and its engine.";
 
 #[derive(Debug)]
 struct Options {
@@ -411,13 +434,6 @@ async fn run(options: Options) -> Result<(), ServeError> {
         None
     };
 
-    if options.spawn_engine && socket_has_listener(&socket).await {
-        return Err(ServeError::Transient(anyhow!(
-            "an engine is already listening on {}; refusing to start another or attach to it \
-             (use --no-spawn-engine to connect to it)",
-            socket.display()
-        )));
-    }
     if shutdown.poll_received() {
         return Ok(());
     }
@@ -445,9 +461,9 @@ async fn run(options: Options) -> Result<(), ServeError> {
     }
 
     // Open the health socket once configuration and directories are validated, right before
-    // starting the engine (or building the Gateway with `--no-spawn-engine`).
+    // looking for the engine (or building the Gateway with `--no-spawn-engine`).
     let initial_doing = if options.spawn_engine {
-        "starting the engine"
+        "looking for an engine"
     } else {
         "waiting for the engine"
     };
@@ -488,16 +504,6 @@ async fn run_with_health(
 ) -> Result<(), ServeError> {
     let mut supervised = if let Some(settings_file) = settings_file {
         let engine_config = runtime_dir.join("engine-config.json");
-        write_engine_config(&engine_config, &config).map_err(classify_transient_or_permanent_io)?;
-        eprintln!("tickbrew: engine log: {}", log.display());
-        let (sup_channels, control) = engine_process::channel(EngineProcess {
-            state: EngineProcessState::Starting,
-            cause: None,
-            exits: Vec::new(),
-            next_start_at: None,
-            pid: None,
-        });
-        config.engine_process = control;
         let executable = program_path(
             std::env::current_exe()
                 .context("locating the tickbrew executable")
@@ -511,16 +517,56 @@ async fn run_with_health(
             extra_args: options.engine_args.clone(),
             log: log.to_path_buf(),
         };
-        let started = EngineSupervisor::start(spec, DEFAULT_POLICY, sup_channels)
-            .await
+        // Before `engine-config.json` is written or the log rotated: an engine may be running already.
+        let found = tokio::select! {
+            biased;
+            () = shutdown.wait() => {
+                health.set_stopping();
+                // Not taken back yet, so left as it was: who stops the server must know it is there.
+                if socket_has_listener(socket).await {
+                    eprintln!(
+                        "tickbrew: an engine is still running on {}; `tickbrew engine-stop` ends it",
+                        socket.display()
+                    );
+                }
+                return Ok(());
+            }
+            found = find_engine(&spec, &config) => found?,
+        };
+        write_engine_config(&spec.engine_config, &config)
             .map_err(classify_transient_or_permanent_io)?;
+        let (sup_channels, control) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        config.engine_process = control;
+        let started = match found {
+            Some((engine, run_id)) => {
+                eprintln!(
+                    "tickbrew: taking back the running engine (process {}, run_id {run_id})",
+                    engine.process.pid()
+                );
+                EngineSupervisor::take_back(spec, DEFAULT_POLICY, sup_channels, engine).await
+            }
+            None => {
+                eprintln!("tickbrew: no engine is running; a new one is started");
+                eprintln!("tickbrew: engine log: {}", log.display());
+                health.set_doing(Some("starting the engine"));
+                EngineSupervisor::start(spec, DEFAULT_POLICY, sup_channels).await
+            }
+        }
+        .map_err(classify_transient_or_permanent_io)?;
         health.set_doing(Some("waiting for the engine"));
         Some(started)
     } else {
         None
     };
+    let mut engine_process = config.engine_process.watch.clone();
 
-    // Build the Gateway (connect to the engine, read hello) unless the child dies or a signal arrives first.
+    // Build the Gateway (connect to the engine, read hello) unless the engine ends or a signal arrives first.
     let router = {
         let build = tickbrew_gateway::build(config);
         tokio::pin!(build);
@@ -530,27 +576,20 @@ async fn run_with_health(
                     biased;
                     () = shutdown.wait() => {
                         health.set_stopping();
-                        if let Some((sup, _)) = supervised.take() {
-                            sup.shutdown().await;
-                        }
-                        return Ok(());
+                        return stop_engine(supervised.take().map(|(sup, _)| sup)).await;
                     }
                     built = &mut build => match built {
                         Ok(router) => router,
                         Err(e) => {
                             health.set_stopping();
-                            if let Some((sup, _)) = supervised.take() {
-                                sup.shutdown().await;
-                            }
+                            fail_engine(supervised.take().map(|(sup, _)| sup)).await;
                             return Err(ServeError::Transient(e));
                         }
                     },
                     status = startup_exit_rx => {
                         health.set_stopping();
-                        if let Some((sup, _)) = supervised.take() {
-                            sup.shutdown().await;
-                        }
-                        return Err(startup_exit_error(status.ok(), "during startup", log));
+                        fail_engine(supervised.take().map(|(sup, _)| sup)).await;
+                        return Err(startup_exit_error(status.ok().flatten(), "during startup", log));
                     }
                 }
             }
@@ -567,20 +606,19 @@ async fn run_with_health(
         }
     };
 
-    // The connection must be to our own child: if it already died, the Gateway talks to someone else.
+    // The connection must be to the engine looked after: if it already ended, the Gateway talks to someone else.
     let supervisor = if let Some((mut sup, mut startup_exit_rx)) = supervised.take() {
         let confirmed = tokio::select! {
             biased;
             () = shutdown.wait() => {
                 health.set_stopping();
-                sup.shutdown().await;
-                return Ok(());
+                return stop_engine(Some(sup)).await;
             }
             res = sup.confirm_started(&mut startup_exit_rx) => res,
         };
         if let Err(status) = confirmed {
             health.set_stopping();
-            sup.shutdown().await;
+            fail_engine(Some(sup)).await;
             return Err(startup_exit_error(status, "right after startup", log));
         }
         Some(sup)
@@ -592,10 +630,7 @@ async fn run_with_health(
         biased;
         () = shutdown.wait() => {
             health.set_stopping();
-            if let Some(sup) = supervisor {
-                sup.shutdown().await;
-            }
-            return Ok(());
+            return stop_engine(supervisor).await;
         }
         bound = tokio::net::TcpListener::bind(options.listen) => {
             let bound = bound
@@ -605,9 +640,7 @@ async fn run_with_health(
                 Ok(pair) => pair,
                 Err(e) => {
                     health.set_stopping();
-                    if let Some(sup) = supervisor {
-                        sup.shutdown().await;
-                    }
+                    fail_engine(supervisor).await;
                     return Err(ServeError::Transient(e));
                 }
             }
@@ -615,30 +648,225 @@ async fn run_with_health(
     };
     if shutdown.poll_received() {
         health.set_stopping();
-        if let Some(sup) = supervisor {
-            sup.shutdown().await;
-        }
-        return Ok(());
+        return stop_engine(supervisor).await;
     }
+    if let Some(sup) = &supervisor {
+        sup.set_ready();
+    }
+    // An engine whose socket is open goes on without this server.
+    let outlives = |process: &EngineProcess| process.state == EngineProcessState::Running;
+    health.set_engine_outlives(outlives(&engine_process.borrow_and_update()));
     health.set_ready();
     // Scripts and tests read this line to learn the (possibly ephemeral) port.
     // A closed stdout must not stop the server, so a write error here is ignored.
     let _ = crate::client::out_line(&format!("tickbrew: listening on http://{local_addr}"));
 
     // Open watches would keep a graceful shutdown waiting, so the signal simply ends the server.
-    let served = tokio::select! {
-        biased;
-        () = shutdown.wait() => Ok(()),
-        served = tickbrew_gateway::serve(listener, router) => served.context("serving").map_err(ServeError::Transient),
+    let served = {
+        let serving = tickbrew_gateway::serve(listener, router);
+        tokio::pin!(serving);
+        let mut watching = true;
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.wait() => break Ok(()),
+                served = &mut serving => {
+                    break served.context("serving").map_err(ServeError::Transient);
+                }
+                changed = engine_process.changed(), if watching => match changed {
+                    Ok(()) => {
+                        health.set_engine_outlives(outlives(&engine_process.borrow_and_update()));
+                    }
+                    Err(_) => watching = false,
+                },
+            }
+        }
     };
     health.set_stopping();
-    // Stop the supervisor first (no start after it), remove the socket only if it belongs to our
-    // child, and kill and wait for any running or starting child while the directory/socket locks
-    // are still held.
-    if let Some(sup) = supervisor {
-        sup.shutdown().await;
+    match served {
+        // Stops the supervisor first (no start after it) and then its engine, while the directory and socket
+        // locks are still held.
+        Ok(()) => stop_engine(supervisor).await,
+        Err(e) => {
+            fail_engine(supervisor).await;
+            Err(e)
+        }
     }
-    served
+}
+
+/// A stop that was asked for ends the engine too; the status tells when it could not.
+async fn stop_engine(supervisor: Option<EngineSupervisor>) -> Result<(), ServeError> {
+    let left = match supervisor {
+        Some(supervisor) => supervisor.shutdown().await,
+        None => None,
+    };
+    match left {
+        Some(pid) => Err(ServeError::Transient(anyhow!(
+            "the engine (process {pid}) is still running"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The server failed by itself: whether the engine ends depends on whether it was ever ready.
+async fn fail_engine(supervisor: Option<EngineSupervisor>) {
+    if let Some(supervisor) = supervisor {
+        supervisor.fail().await;
+    }
+}
+
+/// The digest an engine started now would say: from the same arguments, and the configuration it would read.
+fn configured_digest(args: &Args, spec: &SpawnSpec, config: &Config) -> anyhow::Result<String> {
+    let text = match &args.config {
+        // The file `serve` writes, however it is named, is not read: what is in it is about to be replaced.
+        Some(path) if resolve_path(path) != resolve_path(&spec.engine_config) => {
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+        }
+        _ => config.engine_config_json(),
+    };
+    let engine = serde_json::from_str(&text).context("parsing the engine configuration")?;
+    Ok(config_digest(args, &engine)?)
+}
+
+/// What differs between the engine that answers and the one configured, by name of the field only.
+fn differences(identity: &EngineIdentity, digest: &str) -> Vec<&'static str> {
+    let mut differs = Vec::new();
+    if identity.version != env!("CARGO_PKG_VERSION") {
+        differs.push("version");
+    }
+    if identity.config_digest.as_deref() != Some(digest) {
+        differs.push("configuration");
+    }
+    if !identity.outlives {
+        differs.push("it does not outlive its server");
+    }
+    differs
+}
+
+/// Looks for an engine that is already there (`docs/engine-outlives-gateway.md` § The Gateway). `None`: there
+/// is none and one is to be started. Nothing is signaled and nothing is written.
+async fn find_engine(
+    spec: &SpawnSpec,
+    config: &Config,
+) -> Result<Option<(TakenBack, String)>, ServeError> {
+    // Arguments the engine refuses are its own to report, when one is started.
+    let args = Args::parse(engine_arguments(spec));
+    let settings_file = effective_settings_file(spec);
+    let socket = &spec.socket;
+    let frozen = || {
+        ServeError::Transient(anyhow!(
+            "an engine is already listening on {} but did not answer in {} s; it is neither ended nor \
+             replaced",
+            socket.display(),
+            HELLO_WAIT.as_secs()
+        ))
+    };
+    let deadline = Instant::now() + ENGINE_WAIT;
+    let mut full_since = None;
+    loop {
+        let connected = tokio::time::timeout(HELLO_WAIT, UnixStream::connect(socket)).await;
+        // A queue that was full and takes a connection again is timed from the start the next time.
+        if !matches!(&connected, Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock) {
+            full_since = None;
+        }
+        let waiting_for = match connected {
+            Err(_) => return Err(frozen()),
+            Ok(Ok(stream)) => match ForeignProcess::of_listener(socket, &stream).await {
+                Ok(process) => {
+                    let mut reader = BufReader::new(stream);
+                    let greeting = tokio::time::timeout(HELLO_WAIT, read_greeting(&mut reader))
+                        .await
+                        .map_err(|_| frozen())?;
+                    match greeting {
+                        Greeting::Hello(identity) => {
+                            let unknown = || {
+                                format!(
+                                    "cannot tell whether the engine on {} is the one configured here",
+                                    socket.display()
+                                )
+                            };
+                            let args = args.as_ref().map_err(|e| {
+                                ServeError::Permanent(anyhow!("{e}").context(unknown()))
+                            })?;
+                            let digest = configured_digest(args, spec, config)
+                                .with_context(unknown)
+                                .map_err(classify_permanent_or_io)?;
+                            let differs = differences(&identity, &digest);
+                            if !differs.is_empty() {
+                                return Err(ServeError::Permanent(anyhow!(
+                                    "the engine on {} is not the one configured here (differs: {}); it is \
+                                     left as it is: stop it with `tickbrew engine-stop` and start again",
+                                    socket.display(),
+                                    differs.join(", ")
+                                )));
+                            }
+                            hang_up(reader.into_inner()).await;
+                            let settings_file = settings_file.clone();
+                            let engine = TakenBack {
+                                process,
+                                settings_file,
+                            };
+                            return Ok(Some((engine, identity.run_id)));
+                        }
+                        Greeting::Busy => "it serves another client",
+                        Greeting::Closed => "it closes the connection before its hello",
+                        Greeting::NotAnEngine(reason) => {
+                            return Err(ServeError::Permanent(anyhow!(
+                                "what listens on {} is not an engine: {reason}",
+                                socket.display()
+                            )));
+                        }
+                    }
+                }
+                Err(HoldError::NotOurs) => {
+                    return Err(ServeError::Permanent(anyhow!(
+                        "what listens on {} is not a process of this user",
+                        socket.display()
+                    )));
+                }
+                Err(HoldError::Changed) => "it does not stay the same process when asked again",
+                Err(HoldError::Failed(e)) => {
+                    return Err(ServeError::Transient(
+                        anyhow::Error::new(e).context("holding the engine process"),
+                    ));
+                }
+            },
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(ServeError::Permanent(anyhow!(
+                    "cannot tell whose process listens on {}: {e}",
+                    socket.display()
+                )));
+            }
+            // A full queue: somebody listens and takes no connection.
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if full_since.get_or_insert_with(Instant::now).elapsed() >= HELLO_WAIT {
+                    return Err(frozen());
+                }
+                "it takes no connection"
+            }
+            // Nobody listens. An engine holds its settings file from before it listens until it has ended.
+            Ok(Err(_)) if !is_locked(&lock_path_for(&settings_file)) => return Ok(None),
+            Ok(Err(_)) => "its settings file is in use and it is starting or closing",
+        };
+        if Instant::now() >= deadline {
+            return Err(ServeError::Transient(anyhow!(
+                "waited {} s for the engine on {} with the settings file {}: {waiting_for}",
+                ENGINE_WAIT.as_secs(),
+                socket.display(),
+                settings_file.display()
+            )));
+        }
+        tokio::time::sleep(SEARCH_PAUSE).await;
+    }
+}
+
+/// Ends the connection that asked and waits for the engine to end it too, so that it is free for the link.
+async fn hang_up(mut stream: UnixStream) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = stream.shutdown().await;
+        let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+    })
+    .await;
 }
 
 #[cfg(test)]

@@ -872,8 +872,13 @@ pub async fn accept_loop(listener: UnixListener, shared: Arc<Shared>) {
         }
         let guard = ConnectionGuard(Arc::clone(&shared));
         tasks.spawn(async move {
-            handle_connection(stream, &guard.0).await;
+            let closing = converse(stream, &guard.0).await;
+            // Freed before the client can see the end of its connection, which waits for what is queued to be
+            // read: nothing more is read from it or addressed to it.
             drop(guard);
+            if let Some(closing) = closing {
+                closing.finish().await;
+            }
         });
     }
 }
@@ -940,7 +945,31 @@ async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Resul
     }
 }
 
+/// A conversation that is over on a connection that is still open.
+struct Closing {
+    queue: mpsc::UnboundedSender<String>,
+    writer: AbortOnDrop,
+}
+
+impl Closing {
+    /// Lets the writer send what is queued and shut the socket down; it is aborted if this is dropped.
+    async fn finish(self) {
+        drop(self.queue);
+        let mut writer = self.writer;
+        let _ = (&mut writer.0).await;
+    }
+}
+
+/// One client from start to end, without the single-client slot, for tests.
+#[cfg(test)]
 async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
+    if let Some(closing) = converse(stream, shared).await {
+        closing.finish().await;
+    }
+}
+
+/// Serves one client until no more is to be read from it. `None` when the fault switch fired.
+async fn converse(stream: UnixStream, shared: &Arc<Shared>) -> Option<Closing> {
     let (mut read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     // Aborted when this connection ends or its task is dropped (for example when `run` returns), so the
@@ -974,10 +1003,7 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
         .is_err()
     {
         *shared.client.lock().unwrap() = ClientSlot::None;
-        drop(tx);
-        let mut writer = writer;
-        let _ = (&mut writer.0).await;
-        return;
+        return Some(Closing { queue: tx, writer });
     }
 
     let mut pre_read = Vec::new();
@@ -1009,10 +1035,7 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     }
     if abort_connection {
         *shared.client.lock().unwrap() = ClientSlot::None;
-        drop(tx);
-        let mut writer = writer;
-        let _ = (&mut writer.0).await;
-        return;
+        return Some(Closing { queue: tx, writer });
     }
 
     let send = |msg: &EngineMessage| {
@@ -1091,16 +1114,13 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
                 | GatewayMessage::PanicClose { .. }),
             ) => {
                 if !handle_command(shared, &line, msg, &send) {
-                    return; // fault: the process is exiting, no further answers
+                    return None; // fault: the process is exiting, no further answers
                 }
             }
         }
     }
     *shared.client.lock().unwrap() = ClientSlot::None;
-    drop(tx);
-    // Let the writer drain what is queued and shut the socket down; the guard aborts it if we are dropped.
-    let mut writer = writer;
-    let _ = (&mut writer.0).await;
+    Some(Closing { queue: tx, writer })
 }
 
 /// Assembles the ordered wire lines answering a `query_command`:

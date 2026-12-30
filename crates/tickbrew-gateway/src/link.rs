@@ -398,6 +398,67 @@ async fn next_line<R: AsyncBufReadExt + Unpin>(
     }
 }
 
+/// What the listener on the engine socket says first, for `serve` to decide before it takes an engine back.
+#[derive(Debug)]
+pub enum Greeting {
+    Hello(EngineIdentity),
+    /// The engine has another client.
+    Busy,
+    /// The connection ended before a line.
+    Closed,
+    /// What came is not a `hello`.
+    NotAnEngine(String),
+}
+
+/// The fields of `hello` that say which engine it is.
+#[derive(Debug)]
+pub struct EngineIdentity {
+    pub run_id: String,
+    pub version: String,
+    pub outlives: bool,
+    pub config_digest: Option<String>,
+}
+
+/// Reads the first line of a connection to the engine socket, with the limits and the decoding of the link. The
+/// caller bounds the wait.
+pub async fn read_greeting<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Greeting {
+    let text = match read_line(reader).await {
+        Ok(Line::Text(text)) => text,
+        Ok(Line::Eof) => return Greeting::Closed,
+        Err(err) if err.is::<std::io::Error>() => return Greeting::Closed,
+        Err(err) => return Greeting::NotAnEngine(err.to_string()),
+    };
+    match decode_engine(&text) {
+        Ok(EngineMessage::Hello {
+            run_id,
+            version,
+            outlives,
+            config_digest,
+            ..
+        }) => Greeting::Hello(EngineIdentity {
+            run_id,
+            version,
+            outlives: outlives == Some(true),
+            config_digest,
+        }),
+        Ok(EngineMessage::Error {
+            code: ErrorCode::Busy,
+            ..
+        }) => Greeting::Busy,
+        Ok(_) => Greeting::NotAnEngine("its first line is not a hello".to_owned()),
+        // An engine from before `run_id`: it is one, and none of those outlives its parent.
+        Err(err) => match hello_without_run_id(&text) {
+            Some(info) => Greeting::Hello(EngineIdentity {
+                run_id: info.run_id,
+                version: String::new(),
+                outlives: false,
+                config_digest: None,
+            }),
+            None => Greeting::NotAnEngine(err.to_string()),
+        },
+    }
+}
+
 /// Checks an engine's `hello`: required UUID `run_id` plus configured accounts and instruments.
 pub(crate) fn check_hello(engine: &EngineConfig, info: &EngineInfo) -> Result<(), String> {
     let mut diffs = Vec::new();
@@ -1483,6 +1544,10 @@ async fn run_owner(
                 "tickbrew: engine reconnected with a new run_id {} (previous {})",
                 info.run_id, prev
             );
+        }
+        // Said by a server that looks after its engine, so that its log tells which one it has.
+        if last_run_id.is_none() && engine_process.borrow().state != EngineProcessState::External {
+            eprintln!("tickbrew: connected to the engine, run_id {}", info.run_id);
         }
         last_run_id = Some(info.run_id.clone());
 
