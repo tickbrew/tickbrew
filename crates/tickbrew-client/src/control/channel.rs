@@ -839,7 +839,8 @@ impl Channel {
             ResolvedOp::Apply => self.exec_apply(&conn, &request, &grant, host),
             ResolvedOp::Static(operation) => {
                 let rights = required_rights(operation);
-                if check_operation(&grant, operation).is_err() {
+                let confirm = operation == ControlOperation::ClxConfirm;
+                if check_operation(&grant, operation).is_err() || (confirm && !self.close.allowed) {
                     self.shared.turn_down_with(
                         &conn,
                         &request,
@@ -847,17 +848,7 @@ impl Channel {
                         rights,
                         Refusal::FORBIDDEN,
                     );
-                    return false;
-                }
-                if operation == ControlOperation::ClxConfirm && !self.close.allowed {
-                    self.shared.turn_down_with(
-                        &conn,
-                        &request,
-                        record_op,
-                        rights,
-                        Refusal::FORBIDDEN,
-                    );
-                    return false;
+                    return confirm && self.close_on_refused_confirm(&conn, &request, host);
                 }
                 match request.verb {
                     Verb::Exec if target == Target::Clx => {
@@ -914,6 +905,30 @@ impl Channel {
                 }
             }
         }
+    }
+
+    /// The rights of the agent of `conn` as the settings have them now, for an `exec` about to act: the wait for
+    /// its `dispatched` line may have been long. Refused when the settings closed the connection meanwhile; one that
+    /// only ended is still applied once (`docs/client-control.md` § Order and lost requests).
+    fn grant_now(&mut self, conn: &Conn) -> Result<AgentGrant, Refusal> {
+        self.refresh();
+        grant(&self.settings, conn).cloned().ok_or_else(|| {
+            Refusal::new(
+                closing_result(&self.settings),
+                "the right to the operation was lost",
+            )
+        })
+    }
+
+    /// [`Self::grant_now`], if it still has the rights of `operation`.
+    pub(super) fn still_allowed(
+        &mut self,
+        conn: &Conn,
+        operation: ControlOperation,
+    ) -> Result<AgentGrant, Refusal> {
+        let grant = self.grant_now(conn)?;
+        check_operation(&grant, operation).map_err(|_| Refusal::FORBIDDEN)?;
+        Ok(grant)
     }
 
     fn add_watch(
@@ -999,6 +1014,11 @@ impl Channel {
         let Some(owed) = self.shared.dispatch(conn, request, record_op, rights) else {
             return false;
         };
+        if let Err(refusal) = self.still_allowed(conn, operation) {
+            owed.settle(refusal.result);
+            conn.refuse(request.id, refusal);
+            return false;
+        }
         if !host.apply(action, &Author::Agent(conn.agent.clone())) {
             let refusal = Refusal::new(
                 RecordResult::Invalid,
@@ -1132,6 +1152,15 @@ impl Channel {
         else {
             return false;
         };
+        let allowed = self.grant_now(conn).and_then(|grant| {
+            check_apply_rights(&grant, &host.state().workspace, &ops)
+                .map_err(|_| Refusal::FORBIDDEN)
+        });
+        if let Err(refusal) = allowed {
+            owed.settle(refusal.result);
+            conn.refuse(request.id, refusal);
+            return false;
+        }
         host.apply(
             Action::ApplyWorkspace { ops },
             &Author::Agent(conn.agent.clone()),

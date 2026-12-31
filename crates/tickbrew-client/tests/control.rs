@@ -4733,7 +4733,7 @@ fn without_the_option_no_agent_confirms() {
     let answer = close.exec(&mut agent, confirm_body(A, &value));
     assert_eq!(code(&answer), "forbidden", "{answer}");
     assert_eq!(close.read(&mut agent)["control_clx"], false);
-    assert_eq!(close.phase(), "confirming");
+    assert_eq!(close.phase(), "idle");
     assert_eq!(close.posts(), 0);
 }
 
@@ -4758,7 +4758,7 @@ fn each_right_of_the_panic_close_is_its_own() {
         code(&close.exec(&mut writer, confirm_body(A, &value))),
         "forbidden"
     );
-    assert_eq!(close.exec(&mut writer, cancel_body())["ok"], json!({}));
+    assert_eq!(code(&close.exec(&mut writer, cancel_body())), "conflict");
     let id = close.send(&mut reader, "read", "client:/", json!({}));
     let root = close.answer(&reader, id);
     assert!(!root.to_string().contains("\"exec\""), "{root}");
@@ -6750,4 +6750,340 @@ fn a_tree_has_the_dialog_of_the_panic_close() {
         "{dialog:?}"
     );
     assert_eq!(close.posts(), 0);
+}
+
+#[test]
+fn a_confirm_without_x_closes_the_confirmation() {
+    let mut close = Close::new();
+    let mut agent = close.agent("writer", &[("clx", "-w-")]);
+    let value = close.open(&mut agent);
+    assert_eq!(
+        code(&close.exec(&mut agent, confirm_body(A, &value))),
+        "forbidden"
+    );
+    close.wait_phase("idle");
+
+    // Granting `x` afterwards does not bring it back: the same value sends nothing.
+    close.rights("writer", ControlModule::Clx, "-wx");
+    assert_eq!(
+        code(&close.exec(&mut agent, confirm_body(A, &value))),
+        "conflict"
+    );
+    close.settle();
+    assert_eq!(close.phase(), "idle");
+    assert_eq!(close.posts(), 0);
+    assert_eq!(
+        close.recorded("clx_confirm"),
+        [
+            line_of("refusal", "writer", "forbidden"),
+            line_of("refusal", "writer", "conflict")
+        ]
+    );
+}
+
+#[test]
+fn a_confirm_without_the_option_closes_the_confirmation() {
+    let mut close = Close::with(false, ControlLimits::default(), vec2(1440.0, 900.0));
+    let mut agent = close.agent("alpha", CLX_AGENT);
+    let value = close.open(&mut agent);
+    for _ in 0..2 {
+        let answer = close.exec(&mut agent, confirm_body(A, &value));
+        assert_eq!(code(&answer), "forbidden", "{answer}");
+        assert_eq!(close.phase(), "idle");
+    }
+    close.settle();
+    assert_eq!(close.posts(), 0);
+}
+
+#[test]
+fn a_refused_confirm_closes_it_whatever_was_refused() {
+    // A wrong value or account, from an agent that has `x` and from one that has not.
+    for rights in ["rwx", "rw-"] {
+        for (account, wrong) in [(A, true), (B, false)] {
+            let mut close = Close::new();
+            let mut agent = close.agent("alpha", &[("clx", rights)]);
+            let value = close.open(&mut agent);
+            let sent = if wrong { "0".repeat(32) } else { value.clone() };
+            let answer = close.exec(&mut agent, confirm_body(account, &sent));
+            let expected = if rights == "rwx" {
+                "conflict"
+            } else {
+                "forbidden"
+            };
+            assert_eq!(code(&answer), expected, "{rights}: {answer}");
+            assert_eq!(close.phase(), "idle", "{rights}");
+            close.rights("alpha", ControlModule::Clx, "rwx");
+            let answer = close.exec(&mut agent, confirm_body(A, &value));
+            assert_eq!(code(&answer), "conflict", "{answer}");
+            assert_eq!(close.posts(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_confirm_that_is_invalid_or_of_another_changes_nothing() {
+    let mut close = Close::new();
+    let token = close.dirs.agent("writer", &[("clx", "-w-")]);
+    let mut agent = close.connect(&token);
+    let mut second = close.connect(&token);
+    let mut other = close.agent("other", &[("clx", "-w-")]);
+    let value = close.open(&mut agent);
+
+    // Without `x`, a body that is not that of a `confirm` changes nothing.
+    for body in [
+        json!({"op": "confirm", "account": A}),
+        json!({"op": "confirm", "account": A, "confirmation": value, "more": 1}),
+        json!({"op": "confirm", "account": A, "confirmation": 1}),
+    ] {
+        let answer = close.exec(&mut agent, body);
+        assert_eq!(code(&answer), "forbidden", "{answer}");
+        assert_eq!(close.phase(), "confirming");
+    }
+    // Neither does a `confirm` of another agent or connection.
+    for agent in [&mut second, &mut other] {
+        let answer = close.exec(agent, confirm_body(A, &value));
+        assert_eq!(code(&answer), "forbidden", "{answer}");
+        assert_eq!(close.phase(), "confirming");
+    }
+    // With `x`, an invalid body changes nothing either, and the first one still sends.
+    close.rights("writer", ControlModule::Clx, "-wx");
+    let answer = close.exec(&mut agent, json!({"op": "confirm", "account": A}));
+    assert_eq!(code(&answer), "invalid", "{answer}");
+    assert_eq!(close.phase(), "confirming");
+    let answer = close.exec(&mut agent, confirm_body(A, &value));
+    assert_eq!(answer["ok"]["verdict"], "done", "{answer}");
+    assert_eq!(close.posts(), 1);
+
+    // What a person opened is never touched.
+    let mut close = Close::new();
+    let mut agent = close.agent("writer", &[("clx", "-w-")]);
+    close.click("Panic close SIM-001");
+    close.wait_phase("confirming");
+    let answer = close.exec(&mut agent, confirm_body(A, &"0".repeat(32)));
+    assert_eq!(code(&answer), "forbidden", "{answer}");
+    close.settle();
+    assert_eq!(close.phase(), "confirming");
+    assert_eq!(close.posts(), 0);
+}
+
+#[test]
+fn the_confirmation_closes_when_its_agent_loses_x() {
+    let mut close = Close::new();
+    let mut agent = close.agent("alpha", CLX_AGENT);
+    let value = close.open(&mut agent);
+    close.rights("alpha", ControlModule::Clx, "rw-");
+    close.wait_phase("idle");
+    close.rights("alpha", ControlModule::Clx, "rwx");
+    let answer = close.exec(&mut agent, confirm_body(A, &value));
+    assert_eq!(code(&answer), "conflict", "{answer}");
+    assert_eq!(close.posts(), 0);
+
+    // While the settings are read, the `open` that waits is told.
+    let release = close.gateway.hold_settings();
+    let open = close.send(&mut agent, "exec", CLX, open_body(A));
+    close.wait_phase("reading");
+    close.rights("alpha", ControlModule::Clx, "rw-");
+    let answer = close.answer(&agent, open);
+    assert_eq!(code(&answer), "conflict", "{answer}");
+    assert_eq!(close.phase(), "idle");
+    drop(release);
+}
+
+#[test]
+fn a_confirmation_opened_without_the_means_to_confirm_stays() {
+    // Without `x` at the opening: an unrelated change, `x` granted, and `x` taken back.
+    let mut close = Close::new();
+    let mut agent = close.agent("writer", &[("clx", "-w-")]);
+    close.open(&mut agent);
+    for (module, bits) in [
+        (ControlModule::Session, "r--"),
+        (ControlModule::Clx, "-wx"),
+        (ControlModule::Clx, "-w-"),
+    ] {
+        close.rights("writer", module, bits);
+        close.settle();
+        assert_eq!(close.phase(), "confirming", "{module:?} {bits}");
+    }
+    // Without `--control-clx`.
+    let mut close = Close::with(false, ControlLimits::default(), vec2(1440.0, 900.0));
+    let mut agent = close.agent("alpha", CLX_AGENT);
+    close.open(&mut agent);
+    close.rights("alpha", ControlModule::Clx, "rw-");
+    close.settle();
+    assert_eq!(close.phase(), "confirming");
+    assert_eq!(close.posts(), 0);
+}
+
+/// What happens to the agent while its `exec` waits for the `dispatched` line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Revoked(ControlModule, &'static str),
+    Removed,
+    Disconnected,
+}
+
+/// Lets `held` go once `how` happened to the agent `name`, while the window waits for the record.
+fn meanwhile(
+    settings: PathBuf,
+    name: &str,
+    how: Meanwhile,
+    stream: &UnixStream,
+    held: fs::File,
+) -> thread::JoinHandle<()> {
+    let name = AgentName::parse(name).unwrap();
+    let stream = stream.try_clone().unwrap();
+    thread::spawn(move || {
+        let file = ControlSettingsFile::new(settings);
+        thread::sleep(Duration::from_millis(200));
+        match how {
+            Meanwhile::Revoked(module, bits) => file
+                .set_module_rights(&name, module, ControlRights::parse(bits).unwrap())
+                .unwrap(),
+            Meanwhile::Removed => file.remove_agent(&name).unwrap(),
+            Meanwhile::Disconnected => stream.shutdown(std::net::Shutdown::Both).unwrap(),
+        }
+        // The server has read the end of the connection before the record is let go.
+        thread::sleep(Duration::from_millis(100));
+        drop(held);
+    })
+}
+
+#[test]
+fn a_right_lost_while_the_record_is_waited_for_changes_nothing() {
+    for apply in [false, true] {
+        let module = if apply {
+            // A right of the operations of the batch, not that of `apply` itself.
+            ControlModule::Chart
+        } else {
+            ControlModule::Session
+        };
+        for how in [
+            Meanwhile::Revoked(module, "r--"),
+            Meanwhile::Removed,
+            // A request that was taken and whose connection ended is applied once.
+            Meanwhile::Disconnected,
+        ] {
+            let mut rig = Rig::with_limits(ControlLimits {
+                record: PATIENCE,
+                ..ControlLimits::default()
+            });
+            let token = rig.dirs.agent(
+                "helper",
+                &[("session", "rw-"), ("workspace", "rw-"), ("chart", "rw-")],
+            );
+            let mut agent = rig.hello(&token);
+            rig.wait_agents(1);
+            let (path, body, operation) = if apply {
+                let id = view_id_of(&rig.app, "chart");
+                (
+                    rig.app.state().workspace.path.clone(),
+                    json!({"op": "apply", "ops": [{"op": "set_view", "id": id,
+                        "settings": {"bars": {"type": "time", "size": "15m"}}}]}),
+                    "apply",
+                )
+            } else {
+                (SESSION.to_owned(), select(SIM_2), "select_account")
+            };
+            let before = rig.app.state().workspace.clone();
+            rig.record();
+            let held = rig.hold_record();
+            agent.send(1, "exec", &path, body);
+            rig.wait_queued(1);
+            let settings = rig.dirs.settings().path().to_owned();
+            let other = meanwhile(settings, "helper", how, &agent.stream, held);
+            rig.app.run_logic(&rig.ctx);
+            other.join().unwrap();
+
+            let expected = match how {
+                Meanwhile::Revoked(..) => {
+                    let answer = rig.line(&agent);
+                    assert_eq!(code(&answer), "forbidden", "{operation}: {answer}");
+                    "forbidden"
+                }
+                Meanwhile::Removed => {
+                    rig.closed(&agent);
+                    "forbidden"
+                }
+                Meanwhile::Disconnected => "ok",
+            };
+            let changed = how == Meanwhile::Disconnected;
+            if apply {
+                assert_eq!(
+                    rig.app.state().workspace != before,
+                    changed,
+                    "{operation} {how:?}"
+                );
+            } else {
+                assert_eq!(
+                    rig.selected(),
+                    Some(if changed { SIM_2 } else { SIM_1 }),
+                    "{how:?}"
+                );
+                assert_eq!(rig.app.state().agent_selected_account(), changed);
+            }
+            let lines: Vec<(Value, Value)> = rig
+                .record()
+                .iter()
+                .filter(|line| line["operation"] == operation)
+                .map(|line| (line["event"].clone(), line["result"].clone()))
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    (json!("dispatched"), json!("dispatched")),
+                    (json!("outcome"), json!(expected))
+                ],
+                "{operation} {how:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_right_lost_while_the_record_is_waited_for_touches_no_panic_close() {
+    for (operation, how) in [
+        ("clx_open", Meanwhile::Revoked(ControlModule::Clx, "r--")),
+        ("clx_open", Meanwhile::Removed),
+        ("clx_cancel", Meanwhile::Revoked(ControlModule::Clx, "r--")),
+        ("clx_cancel", Meanwhile::Removed),
+    ] {
+        let patient = ControlLimits {
+            record: PATIENCE,
+            ..ControlLimits::default()
+        };
+        let mut close = Close::with(true, patient, vec2(1440.0, 900.0));
+        let mut agent = close.agent("alpha", CLX_AGENT);
+        let body = if operation == "clx_cancel" {
+            close.open(&mut agent);
+            cancel_body()
+        } else {
+            open_body(A)
+        };
+        let attempt = close.window.state_mut().clx_mut().attempt();
+        let held = close.hold_record();
+        let id = close.queue(&mut agent, "exec", body);
+        let settings = close.dirs.settings().path().to_owned();
+        let other = meanwhile(settings, "alpha", how, &agent.stream, held);
+        close.visible = false;
+        close.pump();
+        other.join().unwrap();
+
+        if how == Meanwhile::Removed {
+            assert_eq!(close.next(&agent), None);
+        } else {
+            let answer = close.answer(&agent, id);
+            assert_eq!(code(&answer), "forbidden", "{operation}: {answer}");
+        }
+        close.wait_phase("idle");
+        if operation == "clx_open" {
+            // Nothing was started, not even to be closed at once.
+            assert_eq!(close.window.state_mut().clx_mut().attempt(), attempt);
+        }
+        assert_eq!(
+            close.recorded(operation).last(),
+            Some(&line_of("outcome", "alpha", "forbidden")),
+            "{operation} {how:?}"
+        );
+        assert_eq!(close.posts(), 0);
+    }
 }
