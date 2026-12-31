@@ -9,7 +9,8 @@ use std::{
 
 use serde_json::{Value, json};
 use tickbrew_client_core::control::{
-    AgentName, AgentTokenDigest, ControlSettingsFile, RecordEntry, RecordPath, RecordResult,
+    AgentName, AgentTokenDigest, ControlSettingsFile, RecordEntry, RecordOperation, RecordPath,
+    RecordResult, RequiredRight,
 };
 use tokio::sync::Notify;
 
@@ -361,18 +362,33 @@ impl Shared {
         Vec::from(discarded)
     }
 
-    /// The line of the record for a request that is not served.
+    /// The line of the record for a request that is not served (syntactic path/op classification
+    /// when `AppState` is unavailable).
     pub(super) fn record_refusal(&self, conn: &Conn, request: &Request, result: RecordResult) {
-        let rights = request
-            .served()
-            .map(|served| tickbrew_client_core::control::required_rights(served.operation))
-            .unwrap_or_default();
+        self.record_refusal_with(
+            conn,
+            request,
+            request.record_operation_static(),
+            request.static_required_rights(),
+            result,
+        );
+    }
+
+    /// The line of the record for a request refused after resolving its operation and rights.
+    pub(super) fn record_refusal_with(
+        &self,
+        conn: &Conn,
+        request: &Request,
+        operation: RecordOperation,
+        rights: Vec<RequiredRight>,
+        result: RecordResult,
+    ) {
         self.recorder.line(RecordEntry::refusal(
             RecordEntry::now_ns(),
             std::process::id(),
             Some(conn.agent.clone()),
             Some(RecordPath::parse(&request.path)),
-            request.record_operation(),
+            operation,
             rights,
             result,
         ));
@@ -381,6 +397,19 @@ impl Shared {
     /// Records the refusal of an admitted request and then answers it.
     pub(super) fn turn_down(&self, conn: &Conn, request: &Request, refusal: Refusal) {
         self.record_refusal(conn, request, refusal.result);
+        conn.refuse(request.id, refusal);
+    }
+
+    /// Records a refusal with resolved operation and rights and then answers it.
+    pub(super) fn turn_down_with(
+        &self,
+        conn: &Conn,
+        request: &Request,
+        operation: RecordOperation,
+        rights: Vec<RequiredRight>,
+        refusal: Refusal,
+    ) {
+        self.record_refusal_with(conn, request, operation, rights, refusal.result);
         conn.refuse(request.id, refusal);
     }
 

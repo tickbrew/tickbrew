@@ -212,7 +212,15 @@ impl Behavior<String> for ModuleBehavior<'_> {
 
         let kind = self.view_kind(pane).to_owned();
         if kind == "chart" {
-            chart::show(ui, self.theme, self.state, pane, rect, self.charts);
+            chart::show(
+                ui,
+                self.theme,
+                self.state,
+                pane,
+                rect,
+                self.charts,
+                self.actions,
+            );
             return UiResponse::None;
         }
 

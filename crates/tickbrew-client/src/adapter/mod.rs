@@ -1,16 +1,16 @@
 //! The only code that imports `egui_charts`: it paints the bars and price lines it is given. Decimals become `f64`
 //! here and only here. The library gets no feed, no broker, no storage and no keyboard.
 
-use std::sync::Arc;
+use std::{num::NonZeroU64, sync::Arc};
 
 use egui::{Color32, FontFamily, Rect, Ui, UiBuilder};
 use egui_charts::{
     Chart,
     config::NavigationButtons,
-    model::{Bar as Candle, BarColors, BarData, LineStyle, PriceLine},
+    model::{Bar as Candle, BarColors, BarData, LineStyle, PriceLine, Timeframe},
     scales::{PriceFormatter, TimezoneMode},
     theme::Theme as LibraryTheme,
-    widget::SeriesId,
+    widget::{SeriesId, VisibleTimeRange},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use tickbrew_client_core::Bar;
@@ -44,6 +44,16 @@ pub enum MarkStyle {
     Dotted,
 }
 
+/// Whether `ChartPane::set_visible_time_range` can apply a requested UTC range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeCheck {
+    Ok,
+    /// The chart's time scale has no usable width (`<= 1.0`).
+    NoWidth,
+    /// The range is reversed, empty, maps both ends to the same index, or lies outside the bars.
+    Invalid,
+}
+
 /// What the last frame showed.
 #[derive(Debug, Clone, Copy)]
 pub struct Drawn {
@@ -58,6 +68,7 @@ pub struct Drawn {
 pub struct ChartPane {
     chart: Chart,
     bars: Arc<Vec<Bar>>,
+    interval_ns: u64,
     look: Option<ChartLook>,
     marks: Vec<PriceMark>,
     precision: Option<u8>,
@@ -106,6 +117,35 @@ fn candle(bar: &Bar, look: &ChartLook) -> Candle {
     candle
 }
 
+fn timeframe_from_interval_ns(interval_ns: u64) -> Timeframe {
+    let secs = (interval_ns / 1_000_000_000).max(1);
+    match secs {
+        1 => Timeframe::Sec1,
+        2 => Timeframe::Sec2,
+        5 => Timeframe::Sec5,
+        10 => Timeframe::Sec10,
+        30 => Timeframe::Sec30,
+        60 => Timeframe::Min1,
+        300 => Timeframe::Min5,
+        900 => Timeframe::Min15,
+        1_800 => Timeframe::Min30,
+        3_600 => Timeframe::Hour1,
+        14_400 => Timeframe::Hour4,
+        86_400 => Timeframe::Day1,
+        other => Timeframe::Custom(NonZeroU64::new(other).expect("secs >= 1")),
+    }
+}
+
+fn ns_to_datetime(ns: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+    let signed = i64::try_from(ns).ok()?;
+    Some(chrono::DateTime::from_timestamp_nanos(signed))
+}
+
+fn datetime_to_ns(dt: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    let signed = dt.timestamp_nanos_opt()?;
+    u64::try_from(signed).ok()
+}
+
 impl ChartPane {
     /// `utc` labels the time axis in UTC instead of the system's zone.
     pub fn new(utc: bool) -> Self {
@@ -121,10 +161,20 @@ impl ChartPane {
         Self {
             chart,
             bars: Arc::new(Vec::new()),
+            interval_ns: 60 * 1_000_000_000,
             look: None,
             marks: Vec::new(),
             precision: None,
         }
+    }
+
+    pub fn set_interval_ns(&mut self, interval_ns: u64) {
+        let interval_ns = interval_ns.max(1_000_000_000);
+        if self.interval_ns != interval_ns {
+            self.interval_ns = interval_ns;
+        }
+        self.chart
+            .set_timeframe(timeframe_from_interval_ns(interval_ns));
     }
 
     fn apply_look(&mut self, look: &ChartLook) {
@@ -171,7 +221,7 @@ impl ChartPane {
 
     /// Hands the library what changed since the last frame; when quotes only moved the last bar or added some,
     /// only those are sent. Returns whether the whole series was sent.
-    fn sync_bars(&mut self, bars: &Arc<Vec<Bar>>, look: &ChartLook) -> bool {
+    pub(crate) fn sync_bars(&mut self, bars: &Arc<Vec<Bar>>, look: &ChartLook) -> bool {
         let new_look = self.look.as_ref() != Some(look);
         if new_look {
             self.apply_look(look);
@@ -262,6 +312,76 @@ impl ChartPane {
 
     pub fn follow_latest(&mut self) {
         self.chart.scroll_to_real_time(false);
+    }
+
+    /// Whether the latest bar is currently in sight.
+    pub fn at_latest(&self) -> bool {
+        self.chart
+            .visible_logical_range()
+            .is_none_or(|range| range.right + 0.5 >= self.bars.len() as f32 - 1.0)
+    }
+
+    /// Visible UTC range `(from_ns, to_ns)` across the plot, or `None` without bars.
+    pub fn visible_time_range(&self) -> Option<(u64, u64)> {
+        if self.bars.is_empty() {
+            return None;
+        }
+        let range = self.chart.visible_time_range()?;
+        Some((datetime_to_ns(range.from)?, datetime_to_ns(range.to)?))
+    }
+
+    /// Checks whether `set_visible_time_range(from_ns, to_ns)` is accepted by the library's
+    /// `fit_time_range` limits without mutating the current view, using `Chart`'s own time-to-index
+    /// mapping and anchor index.
+    pub fn check_visible_time_range(&self, from_ns: u64, to_ns: u64) -> RangeCheck {
+        if self.bars.is_empty() || from_ns >= to_ns {
+            return RangeCheck::Invalid;
+        }
+        let (Some(from_dt), Some(to_dt)) = (ns_to_datetime(from_ns), ns_to_datetime(to_ns)) else {
+            return RangeCheck::Invalid;
+        };
+        let Some((from, to)) = self
+            .chart
+            .time_to_index(from_dt)
+            .zip(self.chart.time_to_index(to_dt))
+        else {
+            return RangeCheck::Invalid;
+        };
+        let mapping = self.chart.get_chart_mapping();
+        let base_idx = mapping.base_idx as f64;
+        if to <= from || to < -0.5 || from >= base_idx + 1.0 {
+            return RangeCheck::Invalid;
+        }
+        let has_width = self.chart.visible_logical_range().is_some_and(|logical| {
+            let width = (f64::from(logical.right) - f64::from(logical.left) + 1.0)
+                * f64::from(mapping.bar_spacing)
+                + 1.0;
+            width.is_finite() && width > 1.0
+        });
+        if !has_width {
+            return RangeCheck::NoWidth;
+        }
+        RangeCheck::Ok
+    }
+
+    /// Checks whether `set_visible_time_range(from_ns, to_ns)` is accepted by the chart's limits
+    /// without mutating the current view.
+    #[cfg(test)]
+    pub fn can_set_visible_time_range(&self, from_ns: u64, to_ns: u64) -> bool {
+        self.check_visible_time_range(from_ns, to_ns) == RangeCheck::Ok
+    }
+
+    /// Fits the chart to `[from_ns, to_ns]` with the library's gesture limits (spacing & edges).
+    /// Returns `false` without changing the view if the range is impossible.
+    pub fn set_visible_time_range(&mut self, from_ns: u64, to_ns: u64) -> bool {
+        if self.bars.is_empty() || from_ns >= to_ns {
+            return false;
+        }
+        let (Some(from), Some(to)) = (ns_to_datetime(from_ns), ns_to_datetime(to_ns)) else {
+            return false;
+        };
+        self.chart
+            .set_visible_time_range(VisibleTimeRange::new(from, to))
     }
 
     /// Height on screen of `price` in the last frame.
@@ -403,6 +523,92 @@ mod tests {
         other.dark = false;
         assert!(pane.sync_bars(&series(vec![bar_at(30, "1.1")]), &other));
         assert!(!pane.sync_bars(&series(vec![bar_at(30, "1.2")]), &other));
+    }
+
+    #[test]
+    fn visible_time_range_set_range_and_follow_latest_work_without_drawing() {
+        let mut pane = ChartPane::new(true);
+        pane.set_interval_ns(60 * 1_000_000_000);
+        let base_s = 1_765_000_000_u64;
+        let bars = Arc::new(
+            (0..60_u64)
+                .map(|m| bar_at(base_s + m * 60, "1.1"))
+                .collect::<Vec<_>>(),
+        );
+        pane.sync_bars(&bars, &look());
+        assert!(pane.visible_time_range().is_some());
+        assert!(pane.at_latest());
+
+        let first = bars[0].start_ns;
+        let last = bars[bars.len() - 1].start_ns;
+        let step = 60 * 1_000_000_000_u64;
+
+        // Reversed, equal, completely before first bar, completely after last bar: impossible.
+        for (from, to) in [
+            (first + step, first + step),
+            (first + 2 * step, first + step),
+            (first - 5 * step, first - 2 * step),
+            (last + 2 * step, last + 5 * step),
+        ] {
+            assert!(!pane.can_set_visible_time_range(from, to), "{from}..{to}");
+            assert!(!pane.set_visible_time_range(from, to), "{from}..{to}");
+        }
+
+        // Valid historical slice: updates range immediately and leaves at_latest false.
+        let from = first + 5 * step;
+        let to = first + 20 * step;
+        assert!(pane.can_set_visible_time_range(from, to));
+        assert!(pane.set_visible_time_range(from, to));
+        let (got_from, got_to) = pane.visible_time_range().unwrap();
+        assert!(got_from < got_to);
+        assert!(got_to < last);
+        assert!(!pane.at_latest());
+
+        // follow_latest brings the latest bar back into sight.
+        pane.follow_latest();
+        assert!(pane.at_latest());
+    }
+
+    #[test]
+    fn check_visible_time_range_matches_library_on_gaps_and_session_gaps() {
+        let mut pane = ChartPane::new(true);
+        let step_s = 60_u64;
+        let step_ns = step_s * 1_000_000_000;
+        pane.set_interval_ns(step_ns);
+        let base_s = 1_765_000_000_u64;
+        let mut bars: Vec<Bar> = (0..58_u64)
+            .map(|m| bar_at(base_s + m * step_s, "1.1"))
+            .collect();
+        let before_gap_s = base_s + 57 * step_s;
+        let after_7d_s = before_gap_s + 7 * 86_400;
+        let last_s = after_7d_s + 10 * step_s;
+        bars.push(bar_at(after_7d_s, "1.1"));
+        bars.push(bar_at(last_s, "1.1"));
+        let bars = Arc::new(bars);
+        pane.sync_bars(&bars, &look());
+
+        let before_gap_ns = before_gap_s * 1_000_000_000;
+        let last_ns = last_s * 1_000_000_000;
+
+        // Inside a gap where both endpoints map to the same index.
+        assert_eq!(
+            pane.check_visible_time_range(before_gap_ns + 1, before_gap_ns + 2),
+            RangeCheck::Invalid
+        );
+        assert!(!pane.set_visible_time_range(before_gap_ns + 1, before_gap_ns + 2));
+
+        // After the last bar and a 10m session gap: 2m after last is >= base_idx + 1 in 1m bars.
+        assert_eq!(
+            pane.check_visible_time_range(last_ns + 2 * step_ns, last_ns + 5 * step_ns),
+            RangeCheck::Invalid
+        );
+        assert!(!pane.set_visible_time_range(last_ns + 2 * step_ns, last_ns + 5 * step_ns));
+
+        // Valid range is accepted by both check and set.
+        let from = bars[5].start_ns;
+        let to = bars[20].start_ns;
+        assert_eq!(pane.check_visible_time_range(from, to), RangeCheck::Ok);
+        assert!(pane.set_visible_time_range(from, to));
     }
 
     /// Measurement, not a check: `cargo test --release -p tickbrew-client --lib -- --ignored --nocapture`.

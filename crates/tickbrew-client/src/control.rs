@@ -21,6 +21,12 @@ mod record;
 mod server;
 #[cfg(unix)]
 mod session;
+#[cfg(unix)]
+mod views;
+#[cfg(unix)]
+mod window;
+#[cfg(unix)]
+mod workspace;
 
 #[cfg(unix)]
 pub(crate) use channel::{Channel, Host};
@@ -106,12 +112,17 @@ mod unsupported {
     use std::{path::Path, sync::Arc};
 
     use super::{ControlMark, ControlOptions};
-    use crate::state::{Action, AppState, Author};
+    use crate::{
+        state::{Action, AppState, Author},
+        ui::chart::Charts,
+    };
 
     pub(crate) trait Host {
         fn state(&self) -> &AppState;
+        fn charts(&self) -> &Charts;
         fn panic_close_idle(&self) -> bool;
-        fn apply(&mut self, action: Action, author: &Author);
+        fn user_dragging_or_resizing(&self) -> bool;
+        fn apply(&mut self, action: Action, author: &Author) -> bool;
     }
 
     pub(crate) enum Channel {}
@@ -132,7 +143,7 @@ mod unsupported {
             match *self {}
         }
 
-        pub(crate) fn publish(&mut self, _state: &AppState) {
+        pub(crate) fn publish(&mut self, _state: &AppState, _charts: &Charts) {
             match *self {}
         }
 
