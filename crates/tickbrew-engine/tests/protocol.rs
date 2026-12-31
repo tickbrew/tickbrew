@@ -9312,7 +9312,9 @@ fn lock_is_free(settings_path: &Path) -> bool {
 }
 
 /// Checks `/proc/locks` for a held `FLOCK` on `<settings_path>.lock` owned by `pid` without
-/// acquiring the lock itself (avoiding racing with the engine's single non-blocking `flock`).
+/// acquiring the lock itself (avoiding racing with the engine's single non-blocking `flock`). Only the inode and the
+/// process are compared: the device of `/proc/locks` is the one of the filesystem, which on Btrfs is not the `st_dev`
+/// of the file.
 fn settings_lock_held_by(settings_path: &Path, pid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
 
@@ -9322,9 +9324,6 @@ fn settings_lock_held_by(settings_path: &Path, pid: u32) -> bool {
     let Ok(meta) = std::fs::metadata(&lock_path) else {
         return false;
     };
-    let dev = meta.dev();
-    let expected_maj = rustix::fs::major(dev);
-    let expected_min = rustix::fs::minor(dev);
     let expected_ino = meta.ino();
     let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
         return false;
@@ -9353,25 +9352,8 @@ fn settings_lock_held_by(settings_path: &Path, pid: u32) -> bool {
         if kind != "FLOCK" || holder_pid != pid_str {
             return false;
         }
-        let mut id_parts = dev_ino.split(':');
-        let (Some(maj_s), Some(min_s), Some(ino_s), None) = (
-            id_parts.next(),
-            id_parts.next(),
-            id_parts.next(),
-            id_parts.next(),
-        ) else {
-            return false;
-        };
-        let Ok(maj) = u32::from_str_radix(maj_s, 16) else {
-            return false;
-        };
-        let Ok(min) = u32::from_str_radix(min_s, 16) else {
-            return false;
-        };
-        let Ok(ino) = ino_s.parse::<u64>() else {
-            return false;
-        };
-        maj == expected_maj && min == expected_min && ino == expected_ino
+        // `major:minor:inode`
+        dev_ino.rsplit(':').next().and_then(|ino| ino.parse().ok()) == Some(expected_ino)
     })
 }
 

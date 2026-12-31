@@ -12,12 +12,26 @@ Usage: tickbrew-client [OPTIONS]
 Options:
   --server <url>      Gateway URL (default $TICKBREW_SERVER, else http://127.0.0.1:7600)
   --workspace <file>  Local workspace JSON file path
+  --control           Open the control channel for agents: a local socket, with the rights of control.json
+  --control-clx       With --control, let an agent with x on clx confirm the panic close in this run
   -h, --help          Show this help message
 
 Environment:
   TICKBREW_SERVER     Default Gateway URL when --server is not given
   TICKBREW_TOKEN      Bearer token (kept in memory only; never accepted as an argument)
+  XDG_RUNTIME_DIR     Where --control makes its socket: tickbrew/client-<pid>.sock
+  XDG_CONFIG_HOME     Where control.json is read (default ~/.config)
+  XDG_STATE_HOME      Where control.jsonl records what agents did (default ~/.local/state)
 ";
+
+/// What the command line asks for: the configuration of the client and whether it opens the control channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLine {
+    pub config: CliConfig,
+    pub control: bool,
+    /// Only with `control`: an agent with `x` on `clx` may confirm the panic close.
+    pub control_clx: bool,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct CliConfig {
@@ -58,11 +72,22 @@ fn split_option(arg: &OsString) -> (String, Option<OsString>) {
     }
 }
 
+/// The configuration of [`parse_command_line`], without the options of the control channel.
 pub fn parse_args<I, F>(args: I, env: F) -> Result<CliConfig, String>
 where
     I: IntoIterator<Item = OsString>,
     F: Fn(&str) -> Result<String, VarError>,
 {
+    parse_command_line(args, env).map(|line| line.config)
+}
+
+pub fn parse_command_line<I, F>(args: I, env: F) -> Result<CommandLine, String>
+where
+    I: IntoIterator<Item = OsString>,
+    F: Fn(&str) -> Result<String, VarError>,
+{
+    let mut control = false;
+    let mut control_clx = false;
     let mut server_arg: Option<String> = None;
     let mut workspace_path: Option<PathBuf> = None;
     let mut help = false;
@@ -78,6 +103,8 @@ where
         };
         match name.as_str() {
             "-h" | "--help" => help = true,
+            "--control" if inline.is_none() => control = true,
+            "--control-clx" if inline.is_none() => control_clx = true,
             "--token" => {
                 return Err(
                     "tokens are never accepted as an argument; set TICKBREW_TOKEN".to_owned(),
@@ -94,6 +121,10 @@ where
             }
             _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
         }
+    }
+
+    if control_clx && !control {
+        return Err("--control-clx needs --control".to_owned());
     }
 
     let server = match server_arg {
@@ -115,11 +146,15 @@ where
         }
     };
 
-    Ok(CliConfig {
-        server,
-        token,
-        workspace_path,
-        help,
+    Ok(CommandLine {
+        config: CliConfig {
+            server,
+            token,
+            workspace_path,
+            help,
+        },
+        control,
+        control_clx,
     })
 }
 

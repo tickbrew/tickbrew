@@ -6,15 +6,16 @@ use std::{
 use egui_tiles::Tree;
 
 use crate::{
-    clx::Clx,
+    clx::{Clx, Phase},
     config::CliConfig,
+    control::{Channel, ControlMark, ControlOptions, Host},
     gateway::GatewayWorker,
     layout::{
         arrangement_to_tree, capture_active_views, pane_sizes_from_tree, restore_active_views,
         stabilize_weights, tree_has_container_in_tabs, tree_to_arrangement_with_prev,
     },
     rules::{ViewBuildCounts, ViewCache, interval_ns, required_quote_instruments},
-    state::{Action, AppState, ConnectRequest, ConnectionState, LiveData, WorkspaceStatus},
+    state::{Action, AppState, Author, ConnectRequest, ConnectionState, LiveData, WorkspaceStatus},
     theme::Theme,
     ui::{self, chart::Charts},
 };
@@ -30,6 +31,28 @@ pub struct TickBrewApp {
     theme_applied: bool,
     initial_connect_sent: bool,
     pending_resize_commit: bool,
+    /// The control channel, or why there is none; `None` without `--control`.
+    control: Option<Result<Channel, String>>,
+}
+
+/// The window as the control channel sees it.
+struct Window<'a> {
+    app: &'a mut TickBrewApp,
+    ctx: &'a egui::Context,
+}
+
+impl Host for Window<'_> {
+    fn state(&self) -> &AppState {
+        &self.app.state
+    }
+
+    fn panic_close_idle(&self) -> bool {
+        matches!(self.app.clx.phase(), Phase::Idle)
+    }
+
+    fn apply(&mut self, action: Action, author: &Author) {
+        self.app.apply_action(action, author, Some(self.ctx));
+    }
 }
 
 impl TickBrewApp {
@@ -55,7 +78,56 @@ impl TickBrewApp {
             theme_applied: false,
             initial_connect_sent: false,
             pending_resize_commit: false,
+            control: None,
         }
+    }
+
+    /// Opens the control channel (`--control`). `wake` asks for another frame, from any thread. The client goes on
+    /// without the channel when it cannot be made: the window says why, and so does the error.
+    pub fn start_control(
+        &mut self,
+        options: ControlOptions,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), String> {
+        self.control = None;
+        let started = Channel::start(options, wake);
+        let outcome = started.as_ref().map(|_| ()).map_err(Clone::clone);
+        self.control = Some(started);
+        outcome
+    }
+
+    fn channel(&self) -> Option<&Channel> {
+        self.control.as_ref().and_then(|c| c.as_ref().ok())
+    }
+
+    /// What the top bar shows of the channel.
+    pub fn control_mark(&self) -> Option<ControlMark> {
+        self.control.as_ref().map(|control| match control {
+            Ok(channel) => channel.mark(),
+            Err(cause) => ControlMark::Unavailable {
+                cause: cause.clone(),
+            },
+        })
+    }
+
+    /// The socket, while the channel is open.
+    pub fn control_socket(&self) -> Option<&std::path::Path> {
+        self.channel().map(Channel::socket_path)
+    }
+
+    /// Whether this run lets an agent confirm the panic close (`--control-clx`).
+    pub fn control_clx(&self) -> bool {
+        self.channel().is_some_and(Channel::clx_allowed)
+    }
+
+    /// Waits, at most `limit`, until every line of the record that was queued is written.
+    pub fn flush_control_record(&self, limit: Duration) -> bool {
+        self.channel().is_none_or(|channel| channel.flush(limit))
+    }
+
+    /// Requests of agents that wait for the next frame.
+    pub fn control_queued(&self) -> usize {
+        self.channel().map_or(0, Channel::queued)
     }
 
     pub fn state(&self) -> &AppState {
@@ -87,12 +159,12 @@ impl TickBrewApp {
     }
 
     pub fn dispatch(&mut self, action: Action) {
-        self.apply_action(action, None);
+        self.apply_action(action, &Author::User, None);
     }
 
-    fn apply_action(&mut self, action: Action, ctx: Option<&egui::Context>) {
+    fn apply_action(&mut self, action: Action, author: &Author, ctx: Option<&egui::Context>) {
         let now = Instant::now();
-        let outcome = self.state.dispatch(action, now);
+        let outcome = self.state.dispatch_as(action, author, now);
         if outcome.feeds_reset {
             if let Some(worker) = self.worker.as_mut() {
                 worker.drop_all_feeds();
@@ -242,6 +314,7 @@ impl TickBrewApp {
                 Action::ApplyArrangement {
                     arrangement: candidate,
                 },
+                &Author::User,
                 None,
             );
         }
@@ -250,35 +323,39 @@ impl TickBrewApp {
         }
     }
 
+    /// One whole frame: [`Self::run_logic`] and then the drawing, as `eframe` calls them one after the other.
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if !self.theme_applied {
-            self.theme.apply_to_egui(&ctx);
-            self.theme_applied = true;
-        }
+        self.run_logic(&ctx);
+        self.draw_ui(ui);
+    }
 
+    /// The work of a frame that draws nothing: what arrived from the Gateway and from agents, the feeds, the answers
+    /// of the panic close and the automatic save. `eframe` calls it before the drawing, and alone while the window is
+    /// hidden.
+    pub fn run_logic(&mut self, ctx: &egui::Context) {
         if !self.initial_connect_sent {
             self.initial_connect_sent = true;
             if let Some((server, token)) = self.state.initial_connect_credentials()
                 && self.worker.is_some()
             {
-                self.apply_action(Action::SubmitConnect { server, token }, Some(&ctx));
+                self.apply_action(
+                    Action::SubmitConnect { server, token },
+                    &Author::User,
+                    Some(ctx),
+                );
             }
         }
 
         self.drain_gateway_events();
-        let now = Instant::now();
-        self.sync_and_snapshot_feeds(now);
+        self.sync_and_snapshot_feeds(Instant::now());
         self.clx.poll(&self.state, self.worker.as_ref());
-        self.clx.guard_close(&ctx);
-
-        let now_secs = ctx.input(|i| i.time);
-        if let Some(quotes) = self.state.active_quotes().cloned()
-            && self.state.quote_flashes.update(&quotes, now_secs)
-        {
-            ctx.request_repaint_after(Duration::from_millis(33));
+        // The queue after them, on a window that is up to date; the save and the watches after it.
+        if self.serve_control(ctx) {
+            ctx.request_repaint();
         }
 
+        let now = Instant::now();
         self.state.poll_autosave(now);
         if let WorkspaceStatus::Dirty { since } = self.state.workspace_status {
             let remaining = self
@@ -288,8 +365,43 @@ impl TickBrewApp {
             ctx.request_repaint_after(remaining);
         }
 
+        if let Some(Ok(channel)) = self.control.as_mut() {
+            channel.publish(&self.state);
+        }
+    }
+
+    /// Serves the queue of the channel; says whether another frame is needed.
+    fn serve_control(&mut self, ctx: &egui::Context) -> bool {
+        // Taken out, so that the channel can act on the window it belongs to.
+        let Some(mut control) = self.control.take() else {
+            return false;
+        };
+        let more = match &mut control {
+            Ok(channel) => channel.serve(&mut Window { app: self, ctx }),
+            Err(_) => false,
+        };
+        self.control = Some(control);
+        more
+    }
+
+    fn draw_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if !self.theme_applied {
+            self.theme.apply_to_egui(&ctx);
+            self.theme_applied = true;
+        }
+        self.clx.guard_close(&ctx);
+
+        let now_secs = ctx.input(|i| i.time);
+        if let Some(quotes) = self.state.active_quotes().cloned()
+            && self.state.quote_flashes.update(&quotes, now_secs)
+        {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
         let mut actions = Vec::new();
-        let clx_slot = ui::top_bar::show(ui, &self.state, &self.theme, &mut actions);
+        let mark = self.control_mark();
+        let clx_slot = ui::top_bar::show(ui, &self.state, &self.theme, mark.as_ref(), &mut actions);
         ui::top_bar::show_restart_notice(ui, &self.state, &self.theme, &mut actions);
         ui::status_bar::show(ui, &self.state, &self.theme, &mut actions);
         let tile_outcome = ui::modules::show(
@@ -330,13 +442,18 @@ impl TickBrewApp {
         }
 
         let pointer_down = ctx.input(|i| i.pointer.any_down());
-        if tile_outcome.tile_dropped || (self.pending_resize_commit && !pointer_down) {
+        let commit = tile_outcome.tile_dropped || (self.pending_resize_commit && !pointer_down);
+        if commit {
             self.pending_resize_commit = false;
             self.sync_tree_to_workspace(tile_outcome.dropped_view.as_deref());
         }
 
+        // What a person changes here is after `run_logic`: another frame tells the watches.
+        if (!actions.is_empty() || commit) && self.channel().is_some_and(Channel::has_watches) {
+            ctx.request_repaint();
+        }
         for action in actions {
-            self.apply_action(action, Some(&ctx));
+            self.apply_action(action, &Author::User, Some(&ctx));
         }
     }
 }
@@ -352,11 +469,17 @@ fn build_tree_from_state(state: &AppState) -> Tree<String> {
 }
 
 impl eframe::App for TickBrewApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.run_logic(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.render_ui(ui);
+        self.draw_ui(ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Closes the channel and removes its socket.
+        self.control = None;
         self.state.save_on_exit();
         self.clx.wait_before_exit();
     }
