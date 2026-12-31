@@ -5172,6 +5172,7 @@ dependencies = [
  "egui_kittest",
  "egui_tiles",
  "jiff",
+ "png",
  "rust_decimal",
  "rustix 1.1.6",
  "serde",

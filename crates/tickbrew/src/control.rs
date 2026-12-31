@@ -5,7 +5,7 @@
 #[cfg(unix)]
 mod connect;
 
-use std::ffi::OsString;
+use std::{ffi::OsString, path::PathBuf};
 
 use serde_json::{Map, Value, json};
 use tickbrew_client_core::control::{
@@ -16,6 +16,8 @@ use tickbrew_client_core::control::{
 use crate::client::{OK, REFUSED, TRANSPORT, USAGE, out_line};
 
 const TOKEN_VARIABLE: &str = "TICKBREW_AGENT_TOKEN";
+/// The one path whose answer `--output` writes to a file.
+const FRAME: &str = "client:/screen/frame";
 /// The panic close is opened and confirmed on one connection, so it needs `exec PATH -`.
 const PANIC_CLOSE: &str = r#"Panic close, both steps on one connection, one body per line (the answer to open has the confirmation):
   tickbrew control exec client:/clx -
@@ -46,6 +48,8 @@ const ADMIN_EXIT: &str = "exit codes:
 
 const USE_OPTIONS: &str = "options:
   --client <pid>    the client to use, when several are running
+  --output <file>   with read client:/screen/frame: write the PNG there, with mode 0600 and never over a file, and
+                    print the rest of the answer without it
   -h, --help        show this help
 
 The token is read from $TICKBREW_AGENT_TOKEN, never from an argument. The client is found by its socket,
@@ -120,6 +124,7 @@ fn modules() -> String {
 struct Parsed {
     words: Vec<String>,
     client: Option<u32>,
+    output: Option<PathBuf>,
     help: bool,
 }
 
@@ -161,6 +166,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
                         .map_err(|_| "--client takes a process id".to_owned())?,
                 );
             }
+            "--output" => parsed.output = Some(PathBuf::from(value()?)),
             "--token" => {
                 return Err(format!(
                     "tokens are never accepted as an argument; set {TOKEN_VARIABLE}"
@@ -200,6 +206,9 @@ pub fn main(args: Vec<OsString>) -> i32 {
     }
     #[cfg(unix)]
     match words.as_slice() {
+        _ if parsed.output.is_some() && words != ["read", FRAME] => {
+            usage_error(&format!("--output is only for read {FRAME}"))
+        }
         ["read" | "watch" | "exec", ..] => use_client(&parsed),
         _ if parsed.client.is_some() => usage_error("--client is only for read, watch and exec"),
         _ => match administer(&words) {
@@ -349,7 +358,14 @@ fn use_client(parsed: &Parsed) -> i32 {
         Ok(token) if !token.is_empty() => token,
         _ => return usage_error(&format!("set the token of the agent in {TOKEN_VARIABLE}")),
     };
+    // Before anything is asked: the client would take a picture that has no place.
+    if let Some(output) = &parsed.output
+        && std::fs::symlink_metadata(output).is_ok()
+    {
+        return usage_error("--output never writes over a file, and that one exists");
+    }
     connect::run(connect::Call {
+        output: parsed.output.as_deref(),
         verb,
         path,
         body,

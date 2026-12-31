@@ -70,6 +70,8 @@ enum Kind {
     Event(u64),
     /// The last line of a watch, after which its id is free.
     Ended(u64),
+    /// A picture of the window: it may be far longer than the other lines, and one waits at most.
+    Screen(u64),
     /// Belongs to no request that is waited for.
     Other,
 }
@@ -87,6 +89,10 @@ struct Outbox {
     pending: HashSet<u64>,
     /// Watches that are open or asked for, or whose last line waits to be sent.
     watches: HashMap<u64, Watched>,
+    /// The request of a picture of the window that is waited for or not written yet.
+    screen: Option<u64>,
+    /// The line being written is that picture.
+    writing_screen: bool,
     /// Why the connection was closed: nothing more is taken in, queued, applied or sent on it.
     closed: Option<RecordResult>,
 }
@@ -104,7 +110,10 @@ impl Outbox {
         if self.closed.is_some() {
             return;
         }
-        self.bytes += text.len();
+        // A picture does not count against what else may wait: it is bounded to one by itself.
+        if !matches!(kind, Kind::Screen(_)) {
+            self.bytes += text.len();
+        }
         self.lines.push_back(Line { text, kind });
     }
 }
@@ -186,10 +195,29 @@ impl Conn {
         self.send(locked(&self.out), text, Kind::Answer(id));
     }
 
+    /// Says whether the request `id` may wait for a picture of the window: one does at a time.
+    pub(super) fn claim_screen(&self, id: u64) -> bool {
+        let mut out = locked(&self.out);
+        if out.screen.is_some() {
+            return false;
+        }
+        out.screen = Some(id);
+        true
+    }
+
+    /// Answers the request that claimed a picture with `ok`, which is JSON.
+    pub(super) fn answer_screen(&self, id: u64, ok: &str) {
+        let text = format!(r#"{{"id":{id},"ok":{ok}}}"#);
+        self.send(locked(&self.out), text, Kind::Screen(id));
+    }
+
     /// Answers an admitted request with an error.
     pub(super) fn refuse(&self, id: u64, refusal: Refusal) {
         let mut out = locked(&self.out);
         out.watches.remove(&id);
+        if out.screen == Some(id) {
+            out.screen = None;
+        }
         self.send(out, refusal.line(Some(id)), Kind::Answer(id));
     }
 
@@ -231,8 +259,14 @@ impl Conn {
             {
                 let mut out = locked(&self.out);
                 if let Some(line) = out.lines.pop_front() {
-                    out.bytes -= line.text.len();
+                    if !matches!(line.kind, Kind::Screen(_)) {
+                        out.bytes -= line.text.len();
+                    }
                     match line.kind {
+                        Kind::Screen(id) => {
+                            out.pending.remove(&id);
+                            out.writing_screen = true;
+                        }
                         Kind::Answer(id) => {
                             out.pending.remove(&id);
                         }
@@ -257,6 +291,11 @@ impl Conn {
 
     /// A line was written.
     pub(super) fn sent(&self) {
+        let mut out = locked(&self.out);
+        if std::mem::take(&mut out.writing_screen) {
+            out.screen = None;
+        }
+        drop(out);
         self.space.notify_one();
     }
 

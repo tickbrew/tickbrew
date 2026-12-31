@@ -2,9 +2,10 @@
 //! does one operation, or a session of them. Nothing is ever sent twice.
 
 use std::{
-    io::BufRead,
-    os::unix::fs::{FileTypeExt, MetadataExt},
-    path::PathBuf,
+    fs,
+    io::{BufRead, Write},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -44,6 +45,8 @@ pub struct Call<'a> {
     pub body: Option<Value>,
     pub token: &'a str,
     pub client: Option<u32>,
+    /// Where the picture of a `read` of the frame goes.
+    pub output: Option<&'a Path>,
 }
 
 pub fn run(call: Call<'_>) -> i32 {
@@ -319,10 +322,65 @@ async fn operate(call: Call<'_>) -> i32 {
         "exec" => exec(connection, &request, call.path).await,
         _ => match connection.ask(&request, ANSWER_LIMIT).await {
             Ok(answer) if answer.get("error").is_some() => refused(&answer["error"]),
-            Ok(answer) => answered(&answer["ok"], OK).0,
+            Ok(mut answer) => match call.output {
+                Some(output) => save_picture(answer["ok"].take(), output),
+                None => answered(&answer["ok"], OK).0,
+            },
             Err(lost) => fail(TRANSPORT, lost.cause()),
         },
     }
+}
+
+/// Writes the PNG of an answer to a new file that only this user reads, and prints the rest of the answer.
+fn save_picture(mut ok: Value, output: &Path) -> i32 {
+    let png = ok
+        .as_object_mut()
+        .and_then(|ok| ok.remove("png"))
+        .and_then(|png| base64_decode(png.as_str()?));
+    let Some(png) = png else {
+        return fail(TRANSPORT, "the answer has no picture");
+    };
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(output)
+        .and_then(|mut file| {
+            let written = file
+                // Whatever the umask took away.
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .and_then(|()| file.write_all(&png));
+            // Half a picture is not left behind.
+            written.inspect_err(|_| {
+                let _ = fs::remove_file(output);
+            })
+        });
+    match written {
+        Ok(()) => answered(&ok, OK).0,
+        Err(e) => fail(TRANSPORT, &format!("{}: {e}", output.display())),
+    }
+}
+
+/// Base64 (RFC 4648) with its padding; `None` for anything else.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let text = text.as_bytes();
+    let padding = text.iter().rev().take_while(|&&b| b == b'=').count();
+    if !text.len().is_multiple_of(4) || padding > 2 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut group, mut bits) = (0u32, 0);
+    for &b in &text[..text.len() - padding] {
+        let value = ALPHABET.iter().position(|&a| a == b)?;
+        group = (group << 6 | value as u32) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((group >> bits) as u8);
+        }
+    }
+    Some(bytes)
 }
 
 fn unknown(path: &str, lost: &Lost) -> i32 {
@@ -479,6 +537,30 @@ async fn watch(mut connection: Connection, request: &Value) -> i32 {
         }
         if let Err(code) = out_line(&message["event"].to_string()) {
             return code;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64_decode;
+
+    /// The test vectors of RFC 4648 section 10.
+    #[test]
+    fn base64_has_the_vectors_of_rfc_4648() {
+        for (plain, coded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_decode(coded).as_deref(), Some(plain.as_bytes()));
+        }
+        for bad in ["Zg", "Zg=", "Z===", "Zm9v!A==", "Zg==Zm9v", "Zm=v"] {
+            assert_eq!(base64_decode(bad), None, "{bad}");
         }
     }
 }

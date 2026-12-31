@@ -1079,3 +1079,104 @@ fn a_socket_that_is_not_safe_gets_no_token() {
     assert!(open.err.contains("private directory"), "{}", open.err);
     assert!(listener.accept().is_err(), "the link was followed");
 }
+
+#[test]
+fn the_picture_of_the_window_is_written_to_a_private_file_and_never_over_one() {
+    let dirs = Dirs::new();
+    let token = dirs.agent(
+        "seer",
+        &[
+            ("workspace", "r--"),
+            ("chart", "r--"),
+            ("watchlist", "r--"),
+            ("positions", "r--"),
+            ("orders", "r--"),
+            ("account", "r--"),
+            ("clx", "r--"),
+            ("session", "r--"),
+            ("screen", "r--"),
+        ],
+    );
+    let mut client = Client::start(&dirs);
+    let picture = dirs.root.path().join("window.png");
+    let path = picture.to_str().unwrap();
+    const FRAME: &str = "client:/screen/frame";
+
+    let child = piped(dirs.command(&["read", FRAME, "--output", path], Some(&token)));
+    let (sender, ended) = mpsc::channel();
+    thread::spawn(move || sender.send(child.wait_with_output().unwrap()));
+    let image = Arc::new(egui::ColorImage::filled([3, 2], egui::Color32::RED));
+    let started = Instant::now();
+    // Frames that are drawn, each picture they ask for answered with `image`.
+    let written = loop {
+        if let Ok(output) = ended.try_recv() {
+            break done(output);
+        }
+        assert!(started.elapsed() < PATIENCE, "no answer");
+        let app = &mut client.app;
+        let mut output = client
+            .ctx
+            .run_ui(egui::RawInput::default(), |ui| app.render_ui(ui));
+        for viewport in output.viewport_output.values_mut() {
+            for command in viewport.commands.drain(..) {
+                if let egui::ViewportCommand::Screenshot(callback) = command {
+                    callback.complete(Arc::clone(&image));
+                }
+            }
+        }
+        output.drop_without_applying_deltas();
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!((written.code, written.err.as_str()), (0, ""));
+    let rest = written.json();
+    let mut keys: Vec<&str> = rest
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["height", "pixels_per_point", "taken_ns", "width"]);
+    assert_eq!((&rest["width"], &rest["height"]), (&json!(3), &json!(2)));
+    let png = fs::read(&picture).unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    assert_eq!(mode(&picture), 0o600);
+
+    // Never over a file that is there: nothing is asked and nothing is changed.
+    fs::write(&picture, "mine").unwrap();
+    let again = client.run(&dirs, &["read", FRAME, "--output", path], &token);
+    assert_eq!((again.code, again.out.as_str()), (2, ""));
+    assert!(
+        again.err.contains("--output never writes over a file"),
+        "{}",
+        again.err
+    );
+    assert_eq!(fs::read_to_string(&picture).unwrap(), "mine");
+
+    // Only for the picture.
+    let other = dirs.root.path().join("other");
+    let other = other.to_str().unwrap();
+    for args in [
+        ["read", SESSION, "--output", other],
+        ["watch", FRAME, "--output", other],
+    ] {
+        let refused = client.run(&dirs, &args, &token);
+        assert_eq!((refused.code, refused.out.as_str()), (2, ""), "{args:?}");
+        assert!(
+            refused
+                .err
+                .contains("--output is only for read client:/screen/frame"),
+            "{}",
+            refused.err
+        );
+    }
+    let admin = dirs.run(&["agent", "list", "--output", other]);
+    assert_eq!(admin.code, 2);
+    assert!(!Path::new(other).exists());
+    assert!(
+        dirs.run(&["read", "--help"])
+            .out
+            .contains("--output <file>")
+    );
+}

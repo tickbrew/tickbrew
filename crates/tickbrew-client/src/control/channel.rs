@@ -24,6 +24,7 @@ use super::{
     conn::{Conn, Pending, Refusal, Shared, locked},
     ops::{self, Request, ResolvedOp, Target, Verb},
     record::Recorder,
+    screen::Screen,
     server::{self, Socket},
     session,
     views::{self, ChartSnapshot, ChartWatchState, ViewSourceKey},
@@ -50,6 +51,18 @@ pub(crate) trait Host {
         matches!(self.clx().phase(), Phase::Idle)
     }
     fn user_dragging_or_resizing(&self) -> bool;
+    /// The context that draws the window, for its accessibility tree.
+    fn context(&self) -> Option<&egui::Context> {
+        None
+    }
+    /// Whether the system says that the window is minimized or covered.
+    fn window_reported_hidden(&self) -> bool {
+        false
+    }
+    /// Whether the frame before this one was not drawn: how a hidden window is known where the system does not say.
+    fn window_undrawn(&self) -> bool {
+        false
+    }
     /// Whether the input of this frame has a press or release of the pointer, a key press or an accessibility
     /// action: what a person does with them takes effect when the frame is drawn, after the queue is served.
     fn person_acts(&self) -> bool {
@@ -466,6 +479,7 @@ impl PublishCache {
 pub(crate) struct Channel {
     pub(super) shared: Arc<Shared>,
     runtime: Option<tokio::runtime::Runtime>,
+    pub(super) screen: Screen,
     socket: Socket,
     /// The settings as last read, or why they could not be.
     pub(super) settings: Result<SettingsSnapshot, String>,
@@ -484,8 +498,8 @@ fn read_target(
 ) -> Option<Value> {
     match target {
         Target::Root => Some(ops::permitted(grant, state, control_clx)),
-        // It is of the panic close, not of the state: see `Channel::one`.
-        Target::Clx => None,
+        // Not of the state: see `Channel::one`.
+        Target::Clx | Target::Screen(_) => None,
         Target::Session => Some(session::state_of(state)),
         Target::Window => Some(window::state_of(state)),
         Target::Workspace => Some(workspace::document_of(state)),
@@ -678,6 +692,7 @@ impl Channel {
             socket,
             settings,
             watches: Vec::new(),
+            screen: Screen::default(),
             cache: PublishCache::default(),
             close: AgentClose::new(options.clx),
         })
@@ -709,6 +724,13 @@ impl Channel {
 
     pub(crate) fn queued(&self) -> usize {
         self.shared.queued()
+    }
+
+    /// Runs `work`, which takes long, away from the UI thread.
+    pub(super) fn off_the_window(&self, work: impl FnOnce() + Send + 'static) {
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn_blocking(work);
+        }
     }
 
     pub(crate) fn has_watches(&self) -> bool {
@@ -763,6 +785,7 @@ impl Channel {
         let began = Instant::now();
         // Before the queue: what a person or the Gateway did since the last frame.
         let mut applied = self.follow_clx(host);
+        self.follow_screen(host);
         let limits = &self.shared.limits;
         let (most, time) = (limits.frame_requests.max(1), limits.frame_time);
         // A person wins a tie: the `confirm` of an agent waits for what they did to take effect.
@@ -857,6 +880,12 @@ impl Channel {
                         self.add_watch(conn, request.id, target, operation, host.state());
                         false
                     }
+                    Verb::Read if matches!(target, Target::Screen(_)) => {
+                        if let Target::Screen(picture) = target {
+                            self.take_screen(conn, request, picture, host);
+                        }
+                        false
+                    }
                     Verb::Read => {
                         let value = if target == Target::Clx {
                             Some(self.close.state_of(host.state(), host.clx()))
@@ -921,7 +950,7 @@ impl Channel {
                     st,
                 )
             }
-            Target::Root => return,
+            Target::Root | Target::Screen(_) => return,
         };
         self.watches.push(Watch {
             conn,
@@ -1339,6 +1368,10 @@ impl Drop for Channel {
         for conn in connections {
             self.shared.close(&conn, RecordResult::Unavailable);
         }
+        for (conn, request) in self.screen.take_all() {
+            self.shared
+                .record_refusal(&conn, &request, RecordResult::Unavailable);
+        }
         clx::at_the_end(&mut self.close);
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(AT_THE_END);
@@ -1596,6 +1629,25 @@ mod tests {
         assert!(conn.admit(1, false).is_err(), "its last line still waits");
         assert_eq!(line(&conn), json!({"id": 1, "closed": "lagged"}));
         conn.admit(1, false).unwrap();
+    }
+
+    #[test]
+    fn a_connection_has_one_picture_waiting_until_it_is_written() {
+        let rig = rig();
+        let conn = rig.let_in();
+        conn.admit(1, false).unwrap();
+        assert!(conn.claim_screen(1));
+        assert!(!conn.claim_screen(2));
+        conn.answer_screen(1, r#"{"png":""}"#);
+        assert!(!conn.claim_screen(2), "it waits to be written");
+        assert_eq!(line(&conn), json!({"id": 1, "ok": {"png": ""}}));
+        assert!(!conn.claim_screen(2), "it is being written");
+        conn.sent();
+        assert!(conn.claim_screen(2));
+        // A refusal frees it too.
+        conn.admit(2, false).unwrap();
+        conn.refuse(2, Refusal::FORBIDDEN);
+        assert!(conn.claim_screen(3));
     }
 
     #[test]
