@@ -27,7 +27,7 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 | C3 | S5 | client: panic close | items 2, 4 | done, Sonnet (`b23d8a2`, `09e2dc6`) |
 | C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | done, Sonnet (`2d07247`, `4e9d782`) |
 | C5 | S8 | client: frame and tree | item 2 | done, Sonnet (`5df39e4`, `207eac2`) |
-| C6 | all | proofs with the real programs, verifier, close with the maintainer | none | pending |
+| C6 | all | proofs with the real programs, verifier, close with the maintainer | item 2 | done, corrections by Sonnet (`4e2e2a5`; L16, L17) |
 
 ## Log
 
@@ -69,3 +69,10 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
   - The connect form cannot be in a picture: eframe with `glow` gives the picture right after it paints that same frame, in the UI thread (read in its source). With `wgpu` it would have to be looked at again.
   - Settled: a picture or tree given has one line in the record; an agent that does not read keeps its one picture until it reads or leaves.
   - For C6: a real picture, and whether a visible window is ever answered as hidden when the compositor is late.
+- **L16 (2026-12-30), C6: proofs with the real programs, and the verifier.** Release programs, a real window on niri, the simulator only, everything through `tickbrew control`.
+  - Verifier (a Sonnet sub-agent; Gemini had 2.4% of its week): S1, S3, S4, S6 and S7 PASS, S2 PASS with an advisory, S5 and S8 FAIL. S5: a `confirm` refused for its right or for `--control-clx`, and an agent that lost `x`, left the confirmation up, against the contract; nothing was ever sent without the right. S2: a right revoked while an `exec` waited for its `dispatched` line did not stop it. S8: a sentence of the contract about tooltips was wrong; the text was corrected, not the code.
+  - One batch (`4e2e2a5`, Sonnet high), each defect seen failing first. The same verifier read it again: the four points solved, nothing new.
+  - Proofs after it: 42 of 42. 40 pictures and trees in a row of a visible window, none refused; none with the connect form; hidden window: `unavailable`, and the panic close opens, confirms and closes; the client killed with a `confirm` on its way: `unknown`, nothing sent again; its window closed: the answer arrived and the record says `ok`.
+  - Suite at `4e2e2a5`: 2157 passed, **1 failed**, 13 ignored, Valkey 12 of 12, clippy and fmt clean. The failure is `panic_close_with_a_close_in_flight_never_sends_a_second_close_of_the_position` (`crates/tickbrew-engine/tests/protocol.rs:5721`), in the engine, whose code this feature does not touch: a race of the test, which demands that the single close is still in flight when the panic close looks. Alone it failed 2 of 49 times, with `actions` empty; its assertions of one closing order and one fill had passed. Pending for a writer: make the close stay in flight, not the assertion conditional (rejected in `phase2-clx-netting.md`).
+  - Not verified: another system user on the socket, a build off Unix, a desktop other than niri, a real screen reader.
+- **L17 (2026-12-30), demonstration on the simulator, operated and narrated by the orchestrator**: without rights nothing happened; with them theme and interval changed; the panic close opened without `x` could not be confirmed; with `x` it closed both positions. The maintainer, by options: "Sí, lo doy por probado (Recomendado)". Note, verbatim: "Me parece dejaste abierta una ventana de TickBrew.  ¿Fuiste conciente de ello..?." It was left open for them to look at while they answered, and they were not told; closed after it. Not published.

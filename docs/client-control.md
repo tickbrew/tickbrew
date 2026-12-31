@@ -1,6 +1,6 @@
 # Control of a running client
 
-Design contract of feature `phase2-control-channel` (`odd/tasks/phase2-control-channel.md`). Status: approved, being built.
+Design contract of feature `phase2-control-channel` (`odd/tasks/phase2-control-channel.md`). Status: built and tested by the maintainer; not published.
 
 An agent, a script or a test reads and drives a running `tickbrew-client` through the same named operations as the
 window. The user decides which agent may do what, module by module, as with files in UNIX.
@@ -29,7 +29,7 @@ Plan 9 and Redox. Until the Gateway serves `workspaces:` (delivery 7 of phase 2)
 
 Socket: `$XDG_RUNTIME_DIR/tickbrew/client-<pid>.sock`, mode `0600` in a directory of mode `0700`, bound as the engine
 binds its own. Without `XDG_RUNTIME_DIR` the client starts without the channel and says why. The peer must have the
-same system user. The socket is removed at the end; a stale one is never followed.
+same system user. The socket is removed when the window closes; one left by a client that was killed is ignored.
 
 ## Permissions
 
@@ -149,10 +149,12 @@ Rights of each operation, all `w` unless said:
 - `frame` answers `width` and `height` in pixels, `pixels_per_point`, `taken_ns` and `png` in base64. `tree` answers
   `taken_ns`, `focus`, `root` and `nodes`, parents first. Each node has `id` (a decimal string), `role` (of AccessKit, in
   snake case), `name`, `value` (the text of a plain label is its value), `state` (`disabled`, `selected`, `toggled`,
-  `expanded`), `bounds` in points from the top left of the window, and `children`. Tooltips are not in it.
+  `expanded`), `bounds` in points from the top left of the window, and `children`. A tooltip is in it only while it
+  is shown.
 - Where the system does not tell that a window is hidden, a frame that is not drawn does. A hidden one is never painted for a picture.
 - **No raw input.** The channel takes no clicks, keys or coordinates: they would reach any button and go around the
-  permissions. A gesture without a named operation is a gap of the module, and is corrected there.
+  permissions. A gesture without a named operation is a gap of the module, and is corrected there. Two have none on purpose:
+  opening the connect form, which is where the person gives the token, and opening the symbol search, whose result is an `apply`.
 
 ## Panic close
 
@@ -164,7 +166,7 @@ Rights of each operation, all `w` unless said:
   session, written as 32 hexadecimal digits, with `account` and `expires_ns`. It is in no read, watch, frame, tree or record.
 - `confirm {"account":"...","confirmation":"..."}` checks everything again right before sending: `x`, `--control-clx`,
   the account and the value. Any difference is `conflict` or `forbidden`, nothing is sent, and the confirmation closes.
-  Another agent or connection changes nothing. It answers with the outcome as the window shows it, which can take 30 s.
+  Another agent or connection changes nothing, and neither does an `invalid` body. It answers with the outcome as the window shows it, which can take 30 s.
 - What a person opened, an agent can neither confirm nor cancel; the same between two agents. A person can cancel or
   confirm what an agent opened, and the dialog names the agent. A person who presses CLX always takes the place of an
   agent's confirmation.
@@ -172,7 +174,8 @@ Rights of each operation, all `w` unless said:
   until that took effect. One served between the press and the release of a click is not a tie, and goes first.
 - The confirmation of an agent appears without a gesture of the person. Its button that sends is disabled for 500 ms, and
   the keyboard stays where it was; canceling works at once.
-- The confirmation of an agent closes by itself after 30 s, and at once if the agent disconnects or loses the right.
+- The confirmation of an agent closes by itself after 30 s, and at once if the agent disconnects or loses the right: `w`, or
+  `x` when it could confirm as it opened. An agent with `w` and no `x` may open one, for a person to confirm.
 - An agent dismisses only the result of what it opened.
 - After an agent selects an account, the next CLX of a person asks for confirmation, whatever the settings of the account say.
 - `select_account`, `retry` and an `apply` that touches bindings are `conflict` while the panic close is not idle.
