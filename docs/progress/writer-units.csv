@@ -106,3 +106,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-30,C2b,delicate,batch,gemini-neon,high,2582,20,,pass,claude-sonnet,0,0,2,75c2741,both minors go to C3; about 4.5% of the weekly Gemini quota
 2026-12-30,C3,delicate,unit,claude-sonnet,high,3383,33,354,pass,gemini-neon,0,1,2,b23d8a2,the writer itself reported three more defects and one of them was older
 2026-12-30,C3,delicate,batch,claude-sonnet,high,1095,22,239,pass,orchestrator,0,0,0,09e2dc6,same agent resumed; seven of seven points
+2026-12-30,C4,bounded,unit,claude-sonnet,medium,1380,5,158,pass,claude-sonnet,1,0,3,2d07247,reviewed by the same provider because Gemini had 1.9% of its week; the fake listener of the tests hid the blocker
+2026-12-30,C4,bounded,batch,claude-sonnet,medium,881,5,202,fail,orchestrator,0,0,0,4e9d782,same agent resumed twice; the failure was a test that depended on how the suite starts it

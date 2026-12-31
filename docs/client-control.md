@@ -74,6 +74,10 @@ control panel edits these same settings and adds no other rule.
 `tickbrew control` administers it: `agent add NAME` (prints once a token of 256 random bits), `agent remove NAME`, `agent list`,
 `grant NAME MODULE RIGHTS` and `revoke NAME [MODULE]`. An agent gives its token in `TICKBREW_AGENT_TOKEN`, never as an argument.
 
+`tickbrew control read PATH`, `watch PATH` and `exec PATH JSON` use a running client; with several, `--client PID` chooses.
+`exec PATH -` takes one body per line of stdin and sends all of them on one connection: the panic close needs it, because its
+confirmation is of the connection that opened it. An `exec` without an answer exits 5 and says `unknown`; it is never sent again.
+
 ### What this protects from, and what it does not
 
 It limits an agent that uses the channel, and records it. It does not contain a hostile program that runs as the same
