@@ -1678,6 +1678,92 @@ fn authority_cannot_change_during_a_panic_close() {
     assert_eq!(answer["settings"]["authority"], "full", "{answer}");
 }
 
+// A panic close adopts a single close the venue has not answered, and sends none of its own.
+#[test]
+fn clx_adopts_a_single_close_in_flight_and_never_sends_a_second_one() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = direct(ProtoOaAccountType::Hedged, &[(701, Some("tickbrew"))]);
+    // The venue takes the close and stays silent until the test releases the fill.
+    d.venue
+        .server
+        .set_silent(vec![P::ProtoOaClosePositionReq as u32]);
+    let mut line = Line::connect(&d.engine.socket);
+    line.settle();
+    let (answer, mut messages) =
+        line.command(json!({"type":"close_position","account":"CT-1","position_id":"701"}));
+    assert_eq!(answer["type"], "command_received", "{answer}");
+    let close_id = answer["command_id"].clone();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while d.venue.count(P::ProtoOaClosePositionReq) == 0 {
+        assert!(Instant::now() < deadline, "the close never reached");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (answer, more) = line.command(json!({"type":"panic_close","accounts":["CT-1"]}));
+    assert_eq!(answer["type"], "command_received", "{answer}");
+    let id = answer["command_id"].clone();
+    messages.extend(more);
+    let planned = |m: &Value| m["type"] == "clx_plan" && m["command_id"] == id;
+    if !messages.iter().any(planned) {
+        messages.extend(line.read_until(planned));
+    }
+    // Adopted while the close is still in flight: the only action is the single close.
+    let actions: Vec<&Value> = messages
+        .iter()
+        .filter(|m| planned(m))
+        .flat_map(|m| m["actions"].as_array().unwrap())
+        .collect();
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert_eq!(actions[0]["target"], "position", "{actions:?}");
+    assert_eq!(actions[0]["child_command_id"], close_id, "{actions:?}");
+    let finished =
+        |m: &Value| m["type"] == "clx_summary" && m["command_id"] == id && m["last"] != false;
+    assert!(!messages.iter().any(finished), "{messages:?}");
+
+    let fill = recovery_fill(
+        911,
+        701,
+        ProtoOaTradeSide::Sell,
+        0,
+        Some("tickbrew"),
+        venue_ms(),
+    );
+    d.venue
+        .server
+        .push(wrap(P::ProtoOaExecutionEvent as u32, &fill, None));
+    messages.extend(line.read_until(finished));
+    messages.extend(line.settle());
+
+    assert!(
+        !messages.iter().any(|m| m["type"] == "error"),
+        "{messages:?}"
+    );
+    let results: Vec<&Value> = messages
+        .iter()
+        .filter(|m| m["type"] == "clx_summary" && m["command_id"] == id)
+        .flat_map(|m| m["results"].as_array().unwrap())
+        .collect();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0]["outcome"], "closed", "{results:?}");
+    let events = |kind: &str, event: &str| -> Vec<&Value> {
+        messages
+            .iter()
+            .filter(|m| m["type"] == kind && m["event"] == event)
+            .collect()
+    };
+    let submitted = events("order_event", "submitted");
+    assert_eq!(
+        submitted.len(),
+        1,
+        "exactly one closing order: {messages:?}"
+    );
+    assert_eq!(submitted[0]["command_id"], close_id, "{submitted:?}");
+    assert_eq!(events("order_event", "filled").len(), 1, "{messages:?}");
+    assert_eq!(events("position_event", "closed").len(), 1, "{messages:?}");
+    assert_eq!(d.venue.count(P::ProtoOaClosePositionReq), 1);
+    assert_eq!(d.venue.count(P::ProtoOaNewOrderReq), 0);
+    assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
+}
+
 // S2, S4, S7: an unlabelled position and working order are external; own never sends venue requests for them.
 #[test]
 fn clx_own_never_closes_or_cancels_unlabelled_venue_items() {

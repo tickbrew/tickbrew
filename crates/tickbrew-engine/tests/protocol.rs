@@ -5673,7 +5673,9 @@ fn panic_close_with_a_close_in_flight_never_sends_a_second_close_of_the_position
     let mut c = engine.client();
     c.expect_hello_and_first_quote();
     let position_id = open_long(&mut c, "3");
-    // Back to back: the single close may still be in flight when the panic close looks, or already filled.
+    // Back to back: the single close may still be in flight when the panic close looks, or already filled. Either
+    // way it is the only closing order. The adoption itself is proved where the venue holds the close:
+    // `clx_adopts_a_single_close_in_flight_and_never_sends_a_second_one` in tests/ctrader.rs.
     c.send(&close_msg(CLOSE_ID1, &position_id));
     c.send(&clx_msg(CLX_ID1, &["SIM-001"]));
     let msgs = read_settled(
@@ -5714,19 +5716,62 @@ fn panic_close_with_a_close_in_flight_never_sends_a_second_close_of_the_position
         1,
         "{msgs:?}"
     );
-    // The single close is still in flight when the panic close looks (both commands were sent back to back), so
-    // the panic close adopts it: one action for the position under the single close's command id, no close of its
-    // own (one closing order above), and the position reported closed.
+    // An action, if there is one, is the adopted single close: never a close of the panic close's own.
     let actions = clx_actions(&msgs, CLX_ID1);
-    assert_eq!(actions.len(), 1, "{actions:?}");
-    assert_eq!(actions[0].target, ClxTarget::Position, "{actions:?}");
-    assert_eq!(actions[0].child_command_id, CLOSE_ID1, "{actions:?}");
+    assert!(actions.len() <= 1, "{actions:?}");
+    assert!(
+        actions
+            .iter()
+            .all(|a| a.target == ClxTarget::Position && a.child_command_id == CLOSE_ID1),
+        "{actions:?}"
+    );
     let results: Vec<ClxResult> = clx_summaries(&msgs, CLX_ID1)
         .into_iter()
         .flatten()
         .collect();
-    assert_eq!(results.len(), 1, "{results:?}");
-    assert_eq!(results[0].outcome, ClxOutcome::Closed, "{results:?}");
+    assert_eq!(results.len(), actions.len(), "{results:?}");
+    assert!(
+        results.iter().all(|r| r.outcome == ClxOutcome::Closed),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn panic_close_after_a_single_close_filled_sends_no_close_and_reports_an_empty_result() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let position_id = open_long(&mut c, "3");
+    c.send(&close_msg(CLOSE_ID1, &position_id));
+    let closed = c.read_until(Duration::from_secs(30), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::PositionEvent {
+                    event: PositionEventKind::Closed,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(error_codes(&closed).is_empty(), "{closed:?}");
+    assert_eq!(count_of(&closed, OrderEventKind::Filled), 1, "{closed:?}");
+    // The close has filled: the panic close finds nothing to cancel, close or adopt.
+    c.send(&clx_msg(CLX_ID1, &["SIM-001"]));
+    let msgs = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| has_clx_summary(m, CLX_ID1),
+        Duration::from_secs(1),
+    );
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+    assert!(order_events(&msgs).is_empty(), "{msgs:?}");
+    assert!(clx_actions(&msgs, CLX_ID1).is_empty(), "{msgs:?}");
+    assert!(
+        matches!(clx_summaries(&msgs, CLX_ID1).as_slice(), [r] if r.is_empty()),
+        "{msgs:?}"
+    );
 }
 
 #[test]
