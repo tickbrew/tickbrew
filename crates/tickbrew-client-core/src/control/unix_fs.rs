@@ -1,0 +1,372 @@
+//! Unix file, directory, symlink, ownership, mode, and lock checks using `rustix`.
+//!
+//! All ownership, file-type, link-count, and permission checks run on the opened file descriptor
+//! (`fstat`), never on a path before open.
+
+use std::{
+    ffi::OsStr,
+    fs::{DirBuilder, File},
+    io,
+    os::{
+        fd::{BorrowedFd, OwnedFd},
+        unix::fs::DirBuilderExt,
+    },
+    path::Path,
+};
+
+use rustix::{
+    fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, open, openat, statat},
+    io::Errno,
+    process::geteuid,
+};
+
+use crate::workspace_file::lock_file_exclusive;
+
+#[derive(Debug)]
+pub(crate) enum FsCheckError {
+    Invalid(String),
+    Io(io::Error),
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn mode_bits(mode: rustix::fs::RawMode) -> u32 {
+    mode as u32
+}
+
+/// Validates an opened directory descriptor: directory, owned by `expected_uid`, not writable by group or others.
+pub(crate) fn validate_dir_stat(stat: &Stat, expected_uid: u32, label: &str) -> Result<(), String> {
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(format!("{label} directory is not a directory"));
+    }
+    if stat.st_uid != expected_uid {
+        return Err(format!(
+            "{label} directory is not owned by the current user"
+        ));
+    }
+    let perms = mode_bits(stat.st_mode) & 0o7777;
+    if (perms & 0o022) != 0 {
+        return Err(format!(
+            "{label} directory has mode {perms:04o}; group and others must not be able to write to it"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an opened file descriptor: regular file, not a hard link, owned by `expected_uid`, mode not wider than `0600`.
+pub(crate) fn validate_file_stat(
+    stat: &Stat,
+    expected_uid: u32,
+    label: &str,
+) -> Result<(), String> {
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(format!("{label} must be a regular file"));
+    }
+    if stat.st_nlink != 1 {
+        return Err(format!("{label} must not be a link"));
+    }
+    if stat.st_uid != expected_uid {
+        return Err(format!("{label} is not owned by the current user"));
+    }
+    let perms = mode_bits(stat.st_mode) & 0o7777;
+    if (perms & !0o600) != 0 {
+        return Err(format!(
+            "{label} has mode {perms:04o}; mode must not be wider than 0600"
+        ));
+    }
+    Ok(())
+}
+
+fn current_uid() -> u32 {
+    geteuid().as_raw()
+}
+
+fn is_symlink_errno(err: Errno) -> bool {
+    err == Errno::LOOP
+}
+
+/// Opens an existing parent directory without following symlinks and validates it via `fstat`.
+///
+/// Returns `Ok(None)` when the directory does not exist.
+pub(crate) fn open_existing_dir(
+    parent: &Path,
+    label: &str,
+) -> Result<Option<(OwnedFd, Stat)>, FsCheckError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match open(parent, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(err) if is_symlink_errno(err) => {
+            return Err(FsCheckError::Invalid(format!(
+                "{label} directory must not be a symbolic link"
+            )));
+        }
+        Err(Errno::NOTDIR) => {
+            return Err(FsCheckError::Invalid(format!(
+                "{label} parent path is not a directory"
+            )));
+        }
+        Err(Errno::ACCESS | Errno::PERM) => {
+            return Err(FsCheckError::Invalid(format!(
+                "{label} directory is not accessible to the current user"
+            )));
+        }
+        Err(err) => return Err(FsCheckError::Io(err.into())),
+    };
+
+    let stat = fstat(&fd).map_err(|e| FsCheckError::Io(e.into()))?;
+    validate_dir_stat(&stat, current_uid(), label).map_err(FsCheckError::Invalid)?;
+    Ok(Some((fd, stat)))
+}
+
+/// Opens an existing parent directory or creates it (mode `0700`) if missing, then validates via `fstat`.
+pub(crate) fn ensure_private_dir(
+    parent: &Path,
+    label: &str,
+) -> Result<(OwnedFd, Stat), FsCheckError> {
+    if let Some(opened) = open_existing_dir(parent, label)? {
+        return Ok(opened);
+    }
+
+    match DirBuilder::new().mode(0o700).recursive(true).create(parent) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(FsCheckError::Io(err)),
+    }
+
+    open_existing_dir(parent, label)?.ok_or_else(|| {
+        FsCheckError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{label} directory vanished after creation"),
+        ))
+    })
+}
+
+fn describe_inaccessible_file(dir_fd: BorrowedFd<'_>, file_name: &OsStr, label: &str) -> String {
+    if let Ok(stat) = statat(dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        let ftype = FileType::from_raw_mode(stat.st_mode);
+        if ftype == FileType::Symlink {
+            return format!("{label} must not be a symbolic link");
+        }
+        if ftype != FileType::RegularFile {
+            return format!("{label} must be a regular file");
+        }
+        if stat.st_uid != current_uid() {
+            return format!("{label} is not owned by the current user");
+        }
+    }
+    format!("{label} is not accessible to the current user")
+}
+
+/// Opens an existing regular file under `dir_fd` without following symlinks and checks `fstat`.
+///
+/// Returns `Ok(None)` when the file does not exist.
+pub(crate) fn open_existing_regular_file(
+    dir_fd: BorrowedFd<'_>,
+    file_name: &OsStr,
+    label: &str,
+) -> Result<Option<(File, Stat)>, FsCheckError> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let fd = match openat(dir_fd, file_name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(err) if is_symlink_errno(err) => {
+            return Err(FsCheckError::Invalid(format!(
+                "{label} must not be a symbolic link"
+            )));
+        }
+        Err(Errno::ACCESS | Errno::PERM) => {
+            return Err(FsCheckError::Invalid(describe_inaccessible_file(
+                dir_fd, file_name, label,
+            )));
+        }
+        Err(Errno::NXIO) => {
+            return Err(FsCheckError::Invalid(format!(
+                "{label} must be a regular file"
+            )));
+        }
+        Err(err) => return Err(FsCheckError::Io(err.into())),
+    };
+
+    let stat = fstat(&fd).map_err(|e| FsCheckError::Io(e.into()))?;
+    validate_file_stat(&stat, current_uid(), label).map_err(FsCheckError::Invalid)?;
+    Ok(Some((File::from(fd), stat)))
+}
+
+/// Opens or creates a `0600` private lock file under `dir_fd` (never following symlinks), validates `fstat`,
+/// and acquires an exclusive advisory lock.
+pub(crate) fn acquire_private_lock(
+    dir_fd: BorrowedFd<'_>,
+    lock_name: &OsStr,
+    label: &str,
+) -> Result<File, FsCheckError> {
+    let lock_label = format!("{label} lock file");
+    let flags =
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mode = Mode::RUSR | Mode::WUSR;
+    let fd = match openat(dir_fd, lock_name, flags, mode) {
+        Ok(fd) => fd,
+        Err(err) if is_symlink_errno(err) => {
+            return Err(FsCheckError::Invalid(format!(
+                "{lock_label} must not be a symbolic link"
+            )));
+        }
+        Err(Errno::ISDIR | Errno::NXIO) => {
+            return Err(FsCheckError::Invalid(format!(
+                "{lock_label} must be a regular file"
+            )));
+        }
+        Err(Errno::ACCESS | Errno::PERM) => {
+            return Err(FsCheckError::Invalid(describe_inaccessible_file(
+                dir_fd,
+                lock_name,
+                &lock_label,
+            )));
+        }
+        Err(err) => return Err(FsCheckError::Io(err.into())),
+    };
+
+    let stat = fstat(&fd).map_err(|e| FsCheckError::Io(e.into()))?;
+    validate_file_stat(&stat, current_uid(), &lock_label).map_err(FsCheckError::Invalid)?;
+    let file = File::from(fd);
+    lock_file_exclusive(&file).map_err(FsCheckError::Io)?;
+    Ok(file)
+}
+
+/// Opens or creates a `0600` regular file for read/write append under `dir_fd`, never following symlinks,
+/// and validates `fstat` on the opened file descriptor.
+///
+/// Returns `(file, stat, created)`.
+pub(crate) fn open_or_create_private_rw_file(
+    dir_fd: BorrowedFd<'_>,
+    file_name: &OsStr,
+    label: &str,
+) -> Result<(File, Stat, bool), FsCheckError> {
+    let create_flags = OFlags::RDWR
+        | OFlags::CREATE
+        | OFlags::EXCL
+        | OFlags::NOFOLLOW
+        | OFlags::CLOEXEC
+        | OFlags::NONBLOCK;
+    let mode = Mode::RUSR | Mode::WUSR;
+
+    let (fd, created) = match openat(dir_fd, file_name, create_flags, mode) {
+        Ok(fd) => (fd, true),
+        Err(Errno::EXIST) => {
+            let open_flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+            let fd = match openat(dir_fd, file_name, open_flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(err) if is_symlink_errno(err) => {
+                    return Err(FsCheckError::Invalid(format!(
+                        "{label} must not be a symbolic link"
+                    )));
+                }
+                Err(Errno::ISDIR | Errno::NXIO) => {
+                    return Err(FsCheckError::Invalid(format!(
+                        "{label} must be a regular file"
+                    )));
+                }
+                Err(Errno::ACCESS | Errno::PERM) => {
+                    return Err(FsCheckError::Invalid(describe_inaccessible_file(
+                        dir_fd, file_name, label,
+                    )));
+                }
+                Err(err) => return Err(FsCheckError::Io(err.into())),
+            };
+            (fd, false)
+        }
+        Err(Errno::ACCESS | Errno::PERM) => {
+            return Err(FsCheckError::Invalid(format!(
+                "{label} cannot be created in its directory"
+            )));
+        }
+        Err(err) => return Err(FsCheckError::Io(err.into())),
+    };
+
+    let stat = fstat(&fd).map_err(|e| FsCheckError::Io(e.into()))?;
+    validate_file_stat(&stat, current_uid(), label).map_err(FsCheckError::Invalid)?;
+    Ok((File::from(fd), stat, created))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_file_stat(uid: u32, mode: u32, nlink: u32) -> Stat {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe");
+        let file = File::create(&path).unwrap();
+        let mut stat = fstat(&file).unwrap();
+        stat.st_uid = uid;
+        let raw_mode = (mode_bits(stat.st_mode) & !0o7777) | mode;
+        stat.st_mode = raw_mode as _;
+        stat.st_nlink = nlink as _;
+        stat
+    }
+
+    fn synthetic_dir_stat(uid: u32, mode: u32) -> Stat {
+        let dir = tempfile::tempdir().unwrap();
+        let fd = open(
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let mut stat = fstat(&fd).unwrap();
+        stat.st_uid = uid;
+        let raw_mode = (mode_bits(stat.st_mode) & !0o7777) | mode;
+        stat.st_mode = raw_mode as _;
+        stat
+    }
+
+    #[test]
+    fn validate_file_stat_rejects_wrong_owner_wide_mode_and_hard_link() {
+        let ok = synthetic_file_stat(1000, 0o600, 1);
+        assert!(validate_file_stat(&ok, 1000, "settings").is_ok());
+
+        let readonly = synthetic_file_stat(1000, 0o400, 1);
+        assert!(validate_file_stat(&readonly, 1000, "settings").is_ok());
+
+        let other_owner = synthetic_file_stat(1001, 0o600, 1);
+        assert!(
+            validate_file_stat(&other_owner, 1000, "settings")
+                .unwrap_err()
+                .contains("owner")
+                || validate_file_stat(&other_owner, 1000, "settings")
+                    .unwrap_err()
+                    .contains("owned")
+        );
+
+        for wide in [0o640, 0o644, 0o604, 0o660, 0o700, 0o4600, 0o2600, 0o1600] {
+            let st = synthetic_file_stat(1000, wide, 1);
+            assert!(
+                validate_file_stat(&st, 1000, "settings").is_err(),
+                "mode {wide:04o} must be rejected"
+            );
+        }
+
+        let hard_link = synthetic_file_stat(1000, 0o600, 2);
+        assert!(validate_file_stat(&hard_link, 1000, "settings").is_err());
+    }
+
+    #[test]
+    fn validate_dir_stat_rejects_wrong_owner_and_group_or_other_writable() {
+        for ok_mode in [0o700, 0o750, 0o755, 0o500] {
+            let st = synthetic_dir_stat(1000, ok_mode);
+            assert!(
+                validate_dir_stat(&st, 1000, "settings").is_ok(),
+                "dir mode {ok_mode:04o} should be accepted"
+            );
+        }
+
+        let other_owner = synthetic_dir_stat(1001, 0o700);
+        assert!(validate_dir_stat(&other_owner, 1000, "settings").is_err());
+
+        for bad_mode in [0o720, 0o702, 0o770, 0o775, 0o777, 0o757] {
+            let st = synthetic_dir_stat(1000, bad_mode);
+            assert!(
+                validate_dir_stat(&st, 1000, "settings").is_err(),
+                "dir mode {bad_mode:04o} must be rejected"
+            );
+        }
+    }
+}

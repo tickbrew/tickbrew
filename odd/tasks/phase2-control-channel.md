@@ -1,0 +1,47 @@
+# Phase 2: control of a running client
+
+Objective: an agent reads and drives a running client through named operations, with `rwx` rights per module given by the user.
+Branch: `feat/phase2-control-channel`, on `main` (`fc7de90`). Delivery: `ask-on-risk`. Test runner: `cargo test` (`CARGO_BUILD_JOBS=2`) with Valkey, in the build worktrees.
+
+## Specs
+
+Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
+
+- **S1 - Off by default.** § Turning it on: no socket without `--control`; private socket, same system user, visible mark.
+- **S2 - Permissions.** § Permissions. The maintainer: "Todos los módulos en TickBrew deben tener permiso de lectura, escritura, ejecución (Como en UNIX) agéntica dada por el usuario". Nothing granted by default; enforced before dispatch.
+- **S3 - Settings without a panel.** § Settings file and `tickbrew control`. The maintainer: "toda configuración y seguridad debe ir diseñada desde ahora, indepenientemente de que pueda ser manipulable cuando llegue el diseño de nuestro Panel de Control para el UX/UI".
+- **S4 - Named operations.** § Requests: what a user does in the window has an operation, the arrangement of modules included; no raw input; the token of the Gateway stays out, and its address is only read.
+- **S5 - Panic close.** § Panic close: `open` never sends; `confirm` needs `x`, `--control-clx` and the value of that attempt.
+- **S6 - Order and lost requests.** § Order and lost requests.
+- **S7 - Record.** § Record: author of each change, no secrets.
+- **S8 - Screen.** Frame and accessibility tree of a live window, with `r` on every module.
+
+## Tasks
+
+| Task | Specs | Route | Risk | Status |
+| --- | --- | --- | --- | --- |
+| C0 | all | design: cross review by the other provider, approval of the maintainer | none | done (L4, L5, L6) |
+| C1 | S2, S3 | client core: modules, rights, settings file, record | item 2 | done, Gemini (`77be992`, `fcada06`) |
+| C2a | S1, S6, S7 | client: one function for every change, queue in `logic`, socket, `client:/session` | items 2, 4 | in progress; delicate, Sonnet |
+| C2b | S4 | client: `workspaces:`, `client:/window`, `client:/views` | item 2 | pending; delicate, Gemini |
+| C3 | S5 | client: panic close | items 2, 4 | pending; delicate, Sonnet |
+| C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | pending; bounded, Sonnet |
+| C5 | S8 | client: frame and tree | item 2 | pending; bounded, Gemini |
+| C6 | all | proofs with the real programs, verifier, close with the maintainer | none | pending |
+
+## Log
+
+- **L1 (2026-12-30), the maintainer chooses the feature by options**: "Canal de control (Recomendado)", offered as: "Entrega 3: el cliente se maneja con operaciones con nombre y con permisos, sin depender del ratón. [...] Empiezo por el diseño y te traigo sus decisiones antes de programar." Earlier, `phase2-client.md` L39: "Todo en TickBrew debe poder ser administrado por un agente".
+- **L2 (2026-12-30), three decisions by options, with notes, verbatim.**
+  - Entry: "Socket local del cliente (Recomendado)". Note: "Quiero entender que el socket local es un parche temporal, la idea de que pase todo por el gateway es la idea original de parecernos a Plan9 / RedoxOS me supongo.  Corrigeme si estoy mal o no estoy entendiendo del todo tu diseño."
+  - Activation: "Opción al arrancar (Recomendado)", which carried the new wording of `VISION.md` § Client decision, layer 3. Note: "Me supongo esta es la parte de seguridad agéntica que define el usuario.  Recuerda que toda configuración y seguridad debe ir diseñada desde ahora, indepenientemente de que pueda ser manipulable cuando llegue el diseño de nuestro Panel de Control para el UX/UI."
+  - Panic close: "Solo con permiso aparte (Recomendado)". Note: "Todos los módulos en TickBrew deben tener permiso de lectura, escritura, ejecución (Como en UNIX) agéntica dada por el usuario, integra esto en el plan de diseño."
+- **L3 (2026-12-30), what the code says.** Window actions already go through one enum, `Action` (`crates/tickbrew-client/src/state.rs:132`), applied by `TickBrewApp::apply_action`; the panic close goes apart. `Clx::start` sends at once when the settings of the account ask for no confirmation (`crates/tickbrew-client/src/clx.rs`, `poll`), so an agent must not reach it as it is. The layer 3 of `VISION.md` speaks of gestures "through the same path as the mouse": read here as the same `Action`, never raw clicks.
+- **L4 (2026-12-30), the design reviewed by Gemini Neon, twice** (security; what the present code allows): 16 findings, many in both. Taken: rights of every operation of an `apply` and of `session`; the account named in the panic close, its random value of one use, and nobody cancels what another opened; rights checked when the request is applied; an invalid settings file closes everything; `views/<id>` as in its contract, and what a view shows in `client:/views`; operations for focus, tabs, theme, interval, filters and range; `dispatched` before acting; drags and read-only workspaces.
+  - Not taken: "a hidden window cannot answer". eframe 0.37 calls `App::logic` with the window hidden (`epi.rs:156-170`); C2a measures it on Wayland. Nor hiding the server address: the status bar always shows it (`ui/status_bar.rs`) and `parse_base` refuses credentials in it; the contradiction is solved the other way.
+  - Defects of today, seen in passing: `Action::FocusView` does not activate the tab (`state.rs:1265`), corrected in C2b; edits are accepted when `save_blocked` is true, corrected in C2a.
+- **L5 (2026-12-30), recheck of the points of L4**: 4 solved; the rest taken by simpler rules, read by the orchestrator without another review. The screen needs `r` on every module, because a chart, a notice or a result can show any of them; the document of the workspace needs only `r` on `workspace`; every `exec` has two lines in the record; the confirmation of an agent closes by itself; after an agent selects an account, the next CLX of a person asks for confirmation. Waits for the approval of the maintainer.
+- **L6 (2026-12-30), the design is approved** by options: "Sí, apruebo y empieza (Recomendado)", the confirmation of the next CLX after an agent selects an account included. Local work only: no publication and no demo run without asking.
+- **L7 (2026-12-30), C1 written, reviewed and corrected** (`77be992`, `fcada06`, Gemini). Review by a Sonnet sub-agent: 0 blockers, 1 major (a token sent inside a path was written to the record), 6 minors, all taken; the corrections were read by the orchestrator. Suite at `0cc904b`: 2001 passed, 0 failed, Valkey 12 of 12.
+  - The suite before it had 1 failure, of a test of `phase2-engine-outlives`: it took the settings lock to see who had it, and the engine, which tries once, left. `0cc904b` looks at `/proc/locks` instead. It compares the device too, which on Btrfs does not match: C2a corrects it.
+  - 4,500 lines, half of them tests, against the 400 of the planning heuristic: rights, settings and record are one contract, and each rule has its test.

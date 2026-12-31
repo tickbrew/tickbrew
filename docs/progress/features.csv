@@ -30,7 +30,7 @@ cli,serve,engine started again after an exit,unverified,odd/tasks/phase2-engine-
 cli,serve,exit status says whether a retry helps,verified,odd/tasks/phase2-gateway-recovery.md#S2,crates/tickbrew/src/serve.rs;crates/tickbrew-engine/src/settings.rs,
 cli,serve,persistent state directory,verified,odd/tasks/phase2-clx-netting.md#S7,crates/tickbrew/src/serve.rs,
 cli,serve,single serve lock,verified,odd/tasks/hardening-v0.md#S3,crates/tickbrew/src/serve.rs,
-client,automation,control channel for agents,missing,VISION.md#client-decision,,
+client,automation,control channel for agents,incomplete,odd/tasks/phase2-control-channel.md#S2,crates/tickbrew-client-core/src/control.rs;docs/client-control.md,
 client,chart,range bars,missing,VISION.md#next-phases,,
 client,chart,tick bars,missing,VISION.md#next-phases,,
 client,chart,time bars,incomplete,odd/tasks/phase2-client.md#S3,crates/tickbrew-client-core/src/bars.rs;crates/tickbrew-client/src/ui/chart.rs,

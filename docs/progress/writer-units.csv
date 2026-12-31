@@ -98,3 +98,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-29,V5b,bounded,batch,gemini-neon,high,147,,,pass,orchestrator,0,0,0,d96910d,
 2026-12-29,V4,delicate,batch,gemini-neon,high,252,7,,pass,claude-sonnet,0,0,2,1647c4d,the first seconds after a start (L20); written by the other writer because it was its turn
 2026-12-29,V4,delicate,batch,gemini-neon,high,4,,,pass,orchestrator,0,0,0,671f00b,two margins of tests only
+2026-12-30,C1,delicate,unit,gemini-neon,high,4495,,,fail,claude-sonnet,0,1,6,77be992,the first suite failed only in a race of an older test of the engine
+2026-12-30,C1,delicate,batch,gemini-neon,high,950,10,,pass,orchestrator,0,0,1,fcada06,with the correction of that older test in 0cc904b
