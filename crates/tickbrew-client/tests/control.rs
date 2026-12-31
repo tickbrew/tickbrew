@@ -1002,8 +1002,7 @@ fn a_connection_has_a_limit_of_requests_and_of_watches() {
     let in_use = rig.ask(&mut agent, 1, "read", SESSION, json!({}));
     assert_eq!(code(&in_use), "invalid");
     assert_eq!(
-        rig.dirs
-            .record()
+        rig.record()
             .iter()
             .filter(|line| line["result"] == "rate_limited")
             .count(),
