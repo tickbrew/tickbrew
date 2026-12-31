@@ -404,7 +404,7 @@ mod tests {
                 Ok(if opens <= times { replaced() } else { named() })
             })
             .unwrap();
-            assert_eq!((opens, u64::from(stat.st_nlink)), (times + 1, 1));
+            assert_eq!((opens, stat.st_nlink == 1), (times + 1, true));
         }
 
         let mut opens = 0;
