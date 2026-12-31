@@ -5882,11 +5882,17 @@ impl Screen {
 
     /// One whole frame.
     fn draw(&mut self) {
+        self.draw_with(|_| {}, |_| {});
+    }
+
+    /// One whole frame, with what runs in each of its passes before and after the window.
+    fn draw_with(&mut self, before: impl Fn(&egui::Context), after: impl Fn(&mut egui::Ui)) {
         let app = &mut self.rig.app;
-        let mut output = self
-            .rig
-            .ctx
-            .run_ui(self.input.clone(), |ui| app.render_ui(ui));
+        let mut output = self.rig.ctx.run_ui(self.input.clone(), |ui| {
+            before(ui.ctx());
+            app.render_ui(ui);
+            after(ui);
+        });
         self.tree_in_output = output.platform_output.accesskit_update.is_some();
         for viewport in output.viewport_output.values_mut() {
             for command in viewport.commands.drain(..) {
@@ -6530,6 +6536,159 @@ fn accessibility_is_on_after_a_tree_only_if_it_was_before() {
     tree_of(&screen.line(&agent));
     screen.draw();
     assert!(screen.tree_in_output, "turned off under a screen reader");
+}
+
+/// Something else in the first pass of a frame asks for a second one.
+fn discards_the_first_pass(ctx: &egui::Context) {
+    if ctx.current_pass_index() == 0 {
+        ctx.request_discard("the test");
+    }
+}
+
+#[test]
+fn a_screen_reader_that_starts_is_not_turned_off_after_a_frame_of_two_passes() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    // One before, so that what reads the tree is there from the first pass of a frame.
+    screen.send(&mut agent, 1, TREE);
+    tree_of(&screen.line(&agent));
+    screen.draw();
+    screen.queue(&mut agent, 2, "read", TREE, json!({}));
+    // Taken in the first pass; the second one is the last of the frame.
+    screen.draw_with(discards_the_first_pass, |_| {});
+    // A screen reader starts before the next frame.
+    screen.rig.ctx.enable_accesskit();
+    tree_of(&screen.line(&agent));
+    screen.draw();
+    assert!(screen.tree_in_output, "turned off under a screen reader");
+}
+
+#[test]
+fn a_tree_is_never_that_of_a_pass_that_is_not_shown() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.rig.ctx.enable_accesskit();
+    screen.draw();
+    screen.queue(&mut agent, 1, "read", TREE, json!({}));
+    screen.draw_with(discards_the_first_pass, |ui| {
+        if ui.ctx().current_pass_index() == 1 {
+            ui.label("shown pass");
+        }
+    });
+    let (texts, _) = tree_of(&screen.line(&agent));
+    assert!(texts.iter().any(|text| text == "shown pass"), "{texts:?}");
+}
+
+#[test]
+fn a_tree_of_a_pass_that_drew_the_connect_form_is_forbidden() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    // Opened between the request and the pass, and closed before the answer or not.
+    for (id, closed) in [(1, true), (2, false)] {
+        screen.send(&mut agent, id, TREE);
+        assert_eq!(screen.arrived(&agent), None);
+        screen.form(true);
+        screen.draw();
+        if closed {
+            screen.form(false);
+        }
+        let answer = screen.line(&agent);
+        assert_eq!(code(&answer), "forbidden", "{answer:.200}");
+        screen.form(false);
+        screen.draw();
+    }
+}
+
+#[test]
+fn a_waiting_picture_goes_with_an_agent_that_is_no_longer_let_in() {
+    for (case, result) in [
+        ("removed", "forbidden"),
+        ("token", "forbidden"),
+        ("invalid", "settings_invalid"),
+    ] {
+        let mut screen = Screen::new();
+        let mut agent = screen.agent("seer", ALL_READS);
+        screen.send(&mut agent, 1, FRAME);
+        let name = AgentName::parse("seer").unwrap();
+        let settings = screen.rig.dirs.settings();
+        match case {
+            "removed" => settings.remove_agent(&name).unwrap(),
+            "token" => {
+                settings.remove_agent(&name).unwrap();
+                screen.rig.dirs.agent("seer", ALL_READS);
+            }
+            _ => fs::write(settings.path(), "nothing").unwrap(),
+        }
+        screen.draw();
+        screen.paint(&pixels(4, 3));
+        for _ in 0..5 {
+            screen.draw();
+        }
+        screen.rig.closed(&agent);
+        assert_eq!(
+            screen.recorded(),
+            [lines_of("refusal", "seer", FRAME, result)],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn accessibility_is_off_again_after_a_tree_is_withdrawn() {
+    // Hidden.
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.queue(&mut agent, 1, "read", TREE, json!({}));
+    assert_eq!(code(&screen.hidden_line(&agent)), "unavailable");
+    for _ in 0..3 {
+        screen.draw();
+        assert!(!screen.tree_in_output, "left on");
+    }
+
+    // No frame in time: withdrawn in the pass it was turned on for.
+    let mut screen = Screen::with_limits(ControlLimits {
+        frame: Duration::ZERO,
+        ..ControlLimits::default()
+    });
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.send(&mut agent, 1, TREE);
+    assert_eq!(code(&screen.line(&agent)), "unavailable");
+    for _ in 0..3 {
+        screen.draw();
+        assert!(!screen.tree_in_output, "left on");
+    }
+
+    // Its connection ends.
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.send(&mut agent, 1, TREE);
+    drop(agent.stream.shutdown(std::net::Shutdown::Both));
+    let deadline = Instant::now() + PATIENCE;
+    while screen.rig.app.control_mark() != Some(ControlMark::Open { agents: 0 }) {
+        assert!(Instant::now() < deadline, "not closed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    screen.draw();
+    for _ in 0..3 {
+        screen.draw();
+        assert!(!screen.tree_in_output, "left on");
+    }
+}
+
+#[test]
+fn a_request_that_comes_after_the_capture_was_asked_shares_it() {
+    let mut screen = Screen::new();
+    let mut first = screen.agent("seer", ALL_READS);
+    let mut second = screen.agent("other", ALL_READS);
+    screen.send(&mut first, 1, FRAME);
+    assert_eq!(screen.captures, 1);
+    screen.send(&mut second, 1, FRAME);
+    screen.draw();
+    assert_eq!(screen.captures, 1);
+    let image = pixels(4, 3);
+    screen.paint(&image);
+    assert_picture(&screen.line(&first), &image);
+    assert_picture(&screen.line(&second), &image);
 }
 
 #[test]

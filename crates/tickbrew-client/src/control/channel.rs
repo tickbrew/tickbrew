@@ -1651,6 +1651,51 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_that_reuses_the_id_of_a_picture_being_written_does_not_free_the_limit() {
+        let rig = rig();
+        let conn = rig.let_in();
+        conn.admit(1, false).unwrap();
+        assert!(conn.claim_screen(1));
+        conn.answer_screen(1, "{}");
+        line(&conn);
+        // Its id is free once it was taken to be written.
+        conn.admit(1, false).unwrap();
+        assert!(!conn.claim_screen(1));
+        conn.refuse(1, Refusal::FORBIDDEN);
+        assert!(!conn.claim_screen(2), "a second picture would be queued");
+        conn.sent();
+        assert!(conn.claim_screen(2));
+    }
+
+    #[test]
+    fn a_picture_that_is_not_read_leaves_the_other_lines_their_own_limits() {
+        let rig = rig();
+        let conn = rig.let_in();
+        conn.admit(1, false).unwrap();
+        assert!(conn.claim_screen(1));
+        conn.answer_screen(1, &json!("x".repeat(2 * 1024 * 1024)).to_string());
+        let room = |conn: &Conn| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_millis(20), conn.room())
+                        .await
+                        .is_ok()
+                })
+        };
+        assert!(room(&conn), "no more requests would be read");
+        conn.admit(2, true).unwrap();
+        assert!(conn.event(2, &json!({}), 4), "the watch would lag");
+        // The others have their limit of bytes as before.
+        conn.admit(3, false).unwrap();
+        conn.answer(3, json!("x".repeat(2 * 1024 * 1024)));
+        assert!(!room(&conn));
+        assert!(!conn.event(2, &json!({}), 4));
+    }
+
+    #[test]
     fn publish_builds_each_target_once_per_frame_skips_unchanged_and_checks_rights_per_watch() {
         let mut rig = rig();
         // Add a second agent with workspace:r so we can revoke one while keeping the other.

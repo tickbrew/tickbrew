@@ -91,8 +91,8 @@ struct Outbox {
     watches: HashMap<u64, Watched>,
     /// The request of a picture of the window that is waited for or not written yet.
     screen: Option<u64>,
-    /// The line being written is that picture.
-    writing_screen: bool,
+    /// The request whose picture is being written; its id is free again for other requests.
+    writing_screen: Option<u64>,
     /// Why the connection was closed: nothing more is taken in, queued, applied or sent on it.
     closed: Option<RecordResult>,
 }
@@ -215,7 +215,8 @@ impl Conn {
     pub(super) fn refuse(&self, id: u64, refusal: Refusal) {
         let mut out = locked(&self.out);
         out.watches.remove(&id);
-        if out.screen == Some(id) {
+        // Not the claim of the picture that is being written, whose id another request may carry by now.
+        if out.screen == Some(id) && out.writing_screen != Some(id) {
             out.screen = None;
         }
         self.send(out, refusal.line(Some(id)), Kind::Answer(id));
@@ -265,7 +266,7 @@ impl Conn {
                     match line.kind {
                         Kind::Screen(id) => {
                             out.pending.remove(&id);
-                            out.writing_screen = true;
+                            out.writing_screen = Some(id);
                         }
                         Kind::Answer(id) => {
                             out.pending.remove(&id);
@@ -292,7 +293,9 @@ impl Conn {
     /// A line was written.
     pub(super) fn sent(&self) {
         let mut out = locked(&self.out);
-        if std::mem::take(&mut out.writing_screen) {
+        if let Some(id) = out.writing_screen.take()
+            && out.screen == Some(id)
+        {
             out.screen = None;
         }
         drop(out);

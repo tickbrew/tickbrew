@@ -139,6 +139,9 @@ mod unsupported {
             matches!(self.clx().phase(), Phase::Idle)
         }
         fn user_dragging_or_resizing(&self) -> bool;
+        fn person_acts(&self) -> bool {
+            false
+        }
         fn context(&self) -> Option<&egui::Context> {
             None
         }

@@ -430,16 +430,24 @@ impl Plugin for TreeProbe {
                 .accesskit_node_builder(egui::accesskit_root_id(), |_| ())
                 .is_none()
         {
-            ctx.enable_accesskit();
-            self.ours = true;
-            // Another pass before the system is heard again: a screen reader that starts is not turned off.
-            ctx.request_discard("control: accessibility tree");
+            // Turned on only where another pass of this frame can still make the tree, before the system is heard
+            // again: a screen reader that starts is then never turned off. Otherwise in the next frame.
+            if ctx.current_pass_index() == 0 {
+                ctx.enable_accesskit();
+                self.ours = true;
+                ctx.request_discard("control: accessibility tree");
+            }
             ctx.request_repaint();
         }
     }
 
     fn output_hook(&mut self, ctx: &Context, output: &mut FullOutput) {
+        // The tree of a pass that is discarded is of a window that was never shown.
+        let discarded = output.platform_output.requested_discard()
+            && output.platform_output.num_completed_passes
+                < ctx.options(|options| options.max_passes.get());
         if self.wanted
+            && !discarded
             && let Some(update) = &output.platform_output.accesskit_update
         {
             self.wanted = false;
