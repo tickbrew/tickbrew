@@ -108,3 +108,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-30,C3,delicate,batch,claude-sonnet,high,1095,22,239,pass,orchestrator,0,0,0,09e2dc6,same agent resumed; seven of seven points
 2026-12-30,C4,bounded,unit,claude-sonnet,medium,1380,5,158,pass,claude-sonnet,1,0,3,2d07247,reviewed by the same provider because Gemini had 1.9% of its week; the fake listener of the tests hid the blocker
 2026-12-30,C4,bounded,batch,claude-sonnet,medium,881,5,202,fail,orchestrator,0,0,0,4e9d782,same agent resumed twice; the failure was a test that depended on how the suite starts it
+2026-12-30,C5,bounded,unit,claude-sonnet,medium,1706,11,284,pass,claude-sonnet,0,1,5,5df39e4,reviewed by the same provider because Gemini had 2.4% of its week; the major was older than the unit
+2026-12-30,C5,bounded,batch,claude-sonnet,medium,339,6,316,pass,orchestrator,0,0,0,207eac2,same agent resumed; four corrections and six missing tests

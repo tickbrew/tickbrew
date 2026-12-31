@@ -26,7 +26,7 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 | C2b | S4 | client: `workspaces:`, `client:/window`, `client:/views` | item 2 | done, Gemini (`a4ecc26`, `75c2741`) |
 | C3 | S5 | client: panic close | items 2, 4 | done, Sonnet (`b23d8a2`, `09e2dc6`) |
 | C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | done, Sonnet (`2d07247`, `4e9d782`) |
-| C5 | S8 | client: frame and tree | item 2 | pending; bounded, Sonnet (quota of Gemini, L9) |
+| C5 | S8 | client: frame and tree | item 2 | done, Sonnet (`5df39e4`, `207eac2`) |
 | C6 | all | proofs with the real programs, verifier, close with the maintainer | none | pending |
 
 ## Log
@@ -64,3 +64,8 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 - **L13 (2026-12-30), C4 written, reviewed and corrected** (`2d07247`, `4e9d782`, Sonnet medium). Review by another Sonnet sub-agent, because Gemini had 1.9% of its week: 1 blocker, 3 minors. The blocker: each command opened its own connection, and the panic close needs one for `open` and `confirm`; `exec PATH -` is now a session, tested on the real channel in process. `--timeout`, which nobody asked for, was removed. Suite: 2124 passed, 0 failed, 13 ignored, Valkey 12 of 12.
   - The suite before it had 1 failure, of a new test: bash starts asynchronous commands with SIGINT ignored, and the test counted on the default. Reproduced and corrected.
   - Not tried: a real `tickbrew-client` process with a window, another system user, a build off Unix. The first goes to C6.
+- **L14 (2026-12-30), the panic close with the window hidden, decided by the maintainer by options**: "Sí, se permite (Recomendado)": an agent with `x` on `clx`, in a client started with `--control-clx`, may open and confirm it with the window hidden. It closes the question of L10 and L11; no code changes.
+- **L15 (2026-12-30), C5 written, reviewed and corrected** (`5df39e4`, `207eac2`, Sonnet medium). Suite before the review: 2142 passed, 0 failed. Review by another Sonnet sub-agent (Gemini had 2.4% of its week): 0 blockers, no major of C5, 5 minors. Corrected in one batch: two pictures waiting by reusing an id; a screen reader that starts could be turned off; a tree of a pass that is discarded; and, older than C5, the client did not compile off Unix (`person_acts`), corrected but not compiled there. Suite at `207eac2`: 2150 passed, 0 failed, 13 ignored, Valkey 12 of 12, clippy and fmt clean.
+  - The connect form cannot be in a picture: eframe with `glow` gives the picture right after it paints that same frame, in the UI thread (read in its source). With `wgpu` it would have to be looked at again.
+  - Settled: a picture or tree given has one line in the record; an agent that does not read keeps its one picture until it reads or leaves.
+  - For C6: a real picture, and whether a visible window is ever answered as hidden when the compositor is late.
