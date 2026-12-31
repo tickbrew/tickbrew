@@ -37,6 +37,8 @@ pub struct TickBrewApp {
     pending_resize_commit: bool,
     user_dragging_or_resizing: bool,
     logic_frames_without_draw: u8,
+    /// The frame before the present one ran its logic and was not drawn.
+    undrawn: bool,
     /// The control channel, or why there is none; `None` without `--control`.
     control: Option<Result<Channel, String>>,
 }
@@ -62,6 +64,20 @@ impl Host for Window<'_> {
 
     fn user_dragging_or_resizing(&self) -> bool {
         self.app.user_dragging_or_resizing
+    }
+
+    fn context(&self) -> Option<&egui::Context> {
+        Some(self.ctx)
+    }
+
+    fn window_reported_hidden(&self) -> bool {
+        self.ctx.input(|i| {
+            i.viewport().minimized == Some(true) || i.viewport().visible() == Some(false)
+        })
+    }
+
+    fn window_undrawn(&self) -> bool {
+        self.app.undrawn
     }
 
     fn person_acts(&self) -> bool {
@@ -114,6 +130,7 @@ impl TickBrewApp {
             pending_resize_commit: false,
             user_dragging_or_resizing: false,
             logic_frames_without_draw: 0,
+            undrawn: false,
             control: None,
         }
     }
@@ -454,6 +471,7 @@ impl TickBrewApp {
                 self.sync_tree_to_workspace(None);
             }
         }
+        self.undrawn = self.logic_frames_without_draw >= 1;
         self.logic_frames_without_draw = self.logic_frames_without_draw.saturating_add(1);
 
         self.drain_gateway_events();
@@ -536,6 +554,8 @@ impl TickBrewApp {
             &mut self.view_cache,
             &mut actions,
         );
+        // As drawn: an action of this frame may close the form that its picture still has.
+        let connect_form = self.state.show_connect_form;
         ui::connect::show(ui, &mut self.state, &self.theme, &mut actions);
         // Last, so that it stays on top of everything that covers the window.
         if let Some(slot) = clx_slot {
@@ -588,6 +608,10 @@ impl TickBrewApp {
         }
 
         self.user_dragging_or_resizing = tile_dragging || self.pending_resize_commit;
+
+        if let Some(Ok(channel)) = self.control.as_mut() {
+            channel.drawn(&ctx, connect_form);
+        }
 
         // What a person changes here is after `run_logic`: another frame tells the watches.
         if (!actions.is_empty() || commit) && self.channel().is_some_and(Channel::has_watches) {

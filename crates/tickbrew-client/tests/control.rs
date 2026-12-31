@@ -1592,7 +1592,7 @@ fn client_root_lists_variable_paths_for_each_right() {
     );
 
     // With rwx everywhere and without `--control-clx`, client:/clx is listed but not its `confirm`; client:/screen
-    // stays forbidden and unlisted.
+    // is listed too: it has the read right of every module.
     let all_tok = rig.dirs.agent("all", ALL_RIGHTS);
     let mut all = rig.hello(&all_tok);
     let ops = rig.ask(&mut all, 1, "read", "client:/", json!({}))["ok"]["operations"].clone();
@@ -1611,16 +1611,8 @@ fn client_root_lists_variable_paths_for_each_right() {
             &json!({"path": "client:/clx", "op": "exec", "name": "dismiss"}),
         ]
     );
-    assert!(
-        !arr.iter()
-            .any(|e| e["path"].as_str().unwrap().starts_with("client:/screen"))
-    );
-    let forbidden = json!({"code": "forbidden", "message": "forbidden"});
-    for (id, path) in [(3, "client:/screen/tree"), (4, "client:/screen/frame")] {
-        assert_eq!(
-            rig.ask(&mut all, id, "read", path, json!({}))["error"],
-            forbidden
-        );
+    for path in ["client:/screen/tree", "client:/screen/frame"] {
+        assert!(arr.contains(&json!({"path": path, "op": "read"})), "{path}");
     }
 }
 
@@ -4741,7 +4733,7 @@ fn without_the_option_no_agent_confirms() {
     let answer = close.exec(&mut agent, confirm_body(A, &value));
     assert_eq!(code(&answer), "forbidden", "{answer}");
     assert_eq!(close.read(&mut agent)["control_clx"], false);
-    assert_eq!(close.phase(), "confirming");
+    assert_eq!(close.phase(), "idle");
     assert_eq!(close.posts(), 0);
 }
 
@@ -4766,7 +4758,7 @@ fn each_right_of_the_panic_close_is_its_own() {
         code(&close.exec(&mut writer, confirm_body(A, &value))),
         "forbidden"
     );
-    assert_eq!(close.exec(&mut writer, cancel_body())["ok"], json!({}));
+    assert_eq!(code(&close.exec(&mut writer, cancel_body())), "conflict");
     let id = close.send(&mut reader, "read", "client:/", json!({}));
     let root = close.answer(&reader, id);
     assert!(!root.to_string().contains("\"exec\""), "{root}");
@@ -5834,4 +5826,1264 @@ fn an_agent_cancels_while_reading_and_dismisses_only_the_result_that_is_shown() 
     assert_eq!(close.exec(&mut agent, dismiss_body())["ok"], json!({}));
     assert_eq!(close.read(&mut agent)["results"], json!([]));
     assert_eq!(close.posts(), 2);
+}
+
+// The screen (`client:/screen/...`). The window is drawn on a context without a renderer, so the pictures it asks for
+// are answered here with a known image, as `eframe` answers them after it painted a frame.
+
+const FRAME: &str = "client:/screen/frame";
+const TREE: &str = "client:/screen/tree";
+const ALL_READS: &[(&str, &str)] = &[
+    ("workspace", "r--"),
+    ("chart", "r--"),
+    ("watchlist", "r--"),
+    ("positions", "r--"),
+    ("orders", "r--"),
+    ("account", "r--"),
+    ("clx", "r--"),
+    ("session", "r--"),
+    ("screen", "r--"),
+];
+
+struct Screen {
+    rig: Rig,
+    input: egui::RawInput,
+    /// Asked for and not answered yet.
+    asked: Vec<egui::ScreenshotCallback>,
+    /// How many were asked for.
+    captures: usize,
+    /// Whether the last frame made an accessibility tree for the system.
+    tree_in_output: bool,
+}
+
+impl Screen {
+    fn new() -> Self {
+        Self::with_limits(ControlLimits::default())
+    }
+
+    fn with_limits(limits: ControlLimits) -> Self {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(960.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut screen = Self {
+            rig: Rig::with_limits(limits),
+            input,
+            asked: Vec::new(),
+            captures: 0,
+            tree_in_output: false,
+        };
+        screen.draw();
+        screen
+    }
+
+    /// One whole frame.
+    fn draw(&mut self) {
+        self.draw_with(|_| {}, |_| {});
+    }
+
+    /// One whole frame, with what runs in each of its passes before and after the window.
+    fn draw_with(&mut self, before: impl Fn(&egui::Context), after: impl Fn(&mut egui::Ui)) {
+        let app = &mut self.rig.app;
+        let mut output = self.rig.ctx.run_ui(self.input.clone(), |ui| {
+            before(ui.ctx());
+            app.render_ui(ui);
+            after(ui);
+        });
+        self.tree_in_output = output.platform_output.accesskit_update.is_some();
+        for viewport in output.viewport_output.values_mut() {
+            for command in viewport.commands.drain(..) {
+                if let egui::ViewportCommand::Screenshot(callback) = command {
+                    self.asked.push(callback);
+                    self.captures += 1;
+                }
+            }
+        }
+        output.drop_without_applying_deltas();
+    }
+
+    /// The pictures asked for are painted.
+    fn paint(&mut self, image: &Arc<egui::ColorImage>) {
+        for callback in self.asked.drain(..) {
+            callback.complete(Arc::clone(image));
+        }
+    }
+
+    fn agent(&mut self, name: &str, rights: &[(&str, &str)]) -> Agent {
+        let token = self.rig.dirs.agent(name, rights);
+        let mut agent = self.rig.connect();
+        agent.send_raw(&json!({"hello": 1, "token": token}).to_string());
+        self.send(&mut agent, 1000, "client:/");
+        self.line(&agent);
+        agent
+    }
+
+    /// Sends a read and runs frames until the window has taken it.
+    fn send(&mut self, agent: &mut Agent, id: u64, path: &str) {
+        self.queue(agent, id, "read", path, json!({}));
+        self.draw();
+    }
+
+    /// Sends a request and waits for it to be in the queue.
+    fn queue(&mut self, agent: &mut Agent, id: u64, op: &str, path: &str, body: Value) {
+        let before = self.rig.app.control_queued();
+        agent.send(id, op, path, body);
+        let deadline = Instant::now() + PATIENCE;
+        while self.rig.app.control_queued() == before {
+            assert!(Instant::now() < deadline, "nothing was queued");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// What has arrived for `agent`, without a frame.
+    fn arrived(&mut self, agent: &Agent) -> Option<Value> {
+        while let Ok(event) = self.rig.events.try_recv() {
+            match event {
+                Event::Wake => {}
+                Event::Line(id, line) => self.rig.lines.push_back((id, Some(line))),
+                Event::Closed(id) => self.rig.lines.push_back((id, None)),
+            }
+        }
+        let i = self.rig.lines.iter().position(|(id, _)| *id == agent.id)?;
+        let (_, line) = self.rig.lines.remove(i).unwrap();
+        line.map(|line| serde_json::from_str(&line).unwrap())
+    }
+
+    /// The next line of `agent`, while frames are drawn and no picture is painted.
+    fn line(&mut self, agent: &Agent) -> Value {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(line) = self.arrived(agent) {
+                return line;
+            }
+            assert!(Instant::now() < deadline, "the agent received nothing");
+            self.draw();
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The next line of `agent` while the window is hidden: only its logic runs.
+    fn hidden_line(&mut self, agent: &Agent) -> Value {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(line) = self.arrived(agent) {
+                return line;
+            }
+            assert!(Instant::now() < deadline, "the agent received nothing");
+            self.rig.app.run_logic(&self.rig.ctx);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A frame request answered with `image`.
+    fn picture(&mut self, agent: &mut Agent, id: u64, image: &Arc<egui::ColorImage>) -> Value {
+        self.send(agent, id, FRAME);
+        self.draw();
+        self.paint(image);
+        self.line(agent)
+    }
+
+    fn form(&mut self, open: bool) {
+        self.rig.app.state_mut().show_connect_form = open;
+    }
+
+    /// The lines of the record of the screen: `(event, agent, path, result)`.
+    fn recorded(&self) -> Vec<(String, String, String, String)> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        self.rig
+            .record()
+            .iter()
+            .filter(|line| text(&line["path"]).starts_with("client:/screen/"))
+            .map(|line| {
+                (
+                    text(&line["event"]),
+                    text(&line["agent"]),
+                    text(&line["path"]),
+                    text(&line["result"]),
+                )
+            })
+            .collect()
+    }
+}
+
+fn pixels(width: usize, height: usize) -> Arc<egui::ColorImage> {
+    let pixels = (0..width * height)
+        .map(|i| {
+            // Noise, so that a large one is still large as a PNG.
+            let n = (i as u32)
+                .wrapping_mul(2_654_435_761)
+                .rotate_left(13)
+                .wrapping_mul(40_503);
+            let [r, g, b, _] = n.to_le_bytes();
+            egui::Color32::from_rgb(r, g, b)
+        })
+        .collect();
+    Arc::new(egui::ColorImage::new([width, height], pixels))
+}
+
+fn decode_base64(text: &str) -> Vec<u8> {
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut group, mut bits, mut bytes) = (0u32, 0, Vec::new());
+    for c in text.trim_end_matches('=').chars() {
+        group = (group << 6 | ALPHABET.find(c).expect("base64") as u32) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((group >> bits) as u8);
+        }
+    }
+    bytes
+}
+
+/// The answer holds exactly `image`.
+fn assert_picture(answer: &Value, image: &egui::ColorImage) {
+    let ok = answer["ok"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{answer:.200}"));
+    let mut keys: Vec<&str> = ok.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["height", "pixels_per_point", "png", "taken_ns", "width"]
+    );
+    assert_eq!(ok["width"], image.size[0]);
+    assert_eq!(ok["height"], image.size[1]);
+    assert_eq!(ok["pixels_per_point"], 1.0);
+    assert!(ok["taken_ns"].as_u64().unwrap() > 1_700_000_000_000_000_000);
+    let bytes = decode_base64(ok["png"].as_str().unwrap());
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .unwrap();
+    let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut decoded).unwrap();
+    assert_eq!(
+        (info.color_type, info.bit_depth),
+        (png::ColorType::Rgba, png::BitDepth::Eight)
+    );
+    let expected: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+    assert_eq!(&decoded[..info.buffer_size()], &expected[..]);
+}
+
+fn lines_of(
+    event: &str,
+    agent: &str,
+    path: &str,
+    result: &str,
+) -> (String, String, String, String) {
+    (
+        event.to_owned(),
+        agent.to_owned(),
+        path.to_owned(),
+        result.to_owned(),
+    )
+}
+
+/// Every text of a tree answer, and its nodes by id; checks the form of the answer on the way.
+fn tree_of(answer: &Value) -> (Vec<String>, std::collections::HashMap<String, Value>) {
+    let ok = answer["ok"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{answer}"));
+    let mut keys: Vec<&str> = ok.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["focus", "nodes", "root", "taken_ns"]);
+    assert!(ok["taken_ns"].as_u64().unwrap() > 1_700_000_000_000_000_000);
+    let mut texts = Vec::new();
+    let mut nodes = std::collections::HashMap::new();
+    for node in ok["nodes"].as_array().unwrap() {
+        let mut keys: Vec<&str> = node
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["bounds", "children", "id", "name", "role", "state", "value"]
+        );
+        let mut state: Vec<&str> = node["state"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        state.sort_unstable();
+        assert_eq!(state, ["disabled", "expanded", "selected", "toggled"]);
+        for key in ["name", "value"] {
+            if let Some(text) = node[key].as_str() {
+                texts.push(text.to_owned());
+            }
+        }
+        let id = node["id"].as_str().unwrap().to_owned();
+        assert!(nodes.insert(id, node.clone()).is_none(), "an id twice");
+    }
+    let root = ok["root"].as_str().unwrap();
+    assert_eq!(nodes[root]["role"], "window");
+    assert!(nodes.contains_key(ok["focus"].as_str().unwrap()));
+    // Every node is the child of exactly one, but the root.
+    let mut children: Vec<&str> = nodes
+        .values()
+        .flat_map(|node| node["children"].as_array().unwrap())
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    children.sort_unstable();
+    let mut others: Vec<&str> = nodes
+        .keys()
+        .map(String::as_str)
+        .filter(|id| *id != root)
+        .collect();
+    others.sort_unstable();
+    assert_eq!(children, others);
+    (texts, nodes)
+}
+
+fn named<'a>(nodes: &'a std::collections::HashMap<String, Value>, name: &str) -> &'a Value {
+    nodes
+        .values()
+        .find(|node| node["name"] == name)
+        .unwrap_or_else(|| panic!("no node {name}"))
+}
+
+#[test]
+fn a_frame_is_the_picture_of_the_window_without_the_limit_of_a_line() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    let listed = screen_paths(&mut screen, &mut agent, 1001);
+    assert_eq!(listed, [TREE, FRAME]);
+    assert!(screen.asked.is_empty(), "nothing is captured unasked");
+
+    let image = pixels(1024, 768);
+    let answer = screen.picture(&mut agent, 1, &image);
+    assert!(answer["ok"]["png"].as_str().unwrap().len() > 1024 * 1024);
+    assert_eq!(answer["id"], 1);
+    assert_picture(&answer, &image);
+    assert_eq!(screen.captures, 1);
+    for _ in 0..5 {
+        screen.draw();
+    }
+    assert_eq!(screen.captures, 1);
+    assert_eq!(
+        screen.recorded(),
+        [lines_of("outcome", "seer", FRAME, "ok")]
+    );
+    let record = fs::read_to_string(screen.rig.dirs.record_path()).unwrap();
+    assert!(!record.contains("png") && record.len() < 4096, "{record}");
+}
+
+/// The paths of the screen that `client:/` lists.
+fn screen_paths(screen: &mut Screen, agent: &mut Agent, id: u64) -> Vec<String> {
+    screen.send(agent, id, "client:/");
+    let answer = screen.line(agent);
+    let mut paths: Vec<String> = answer["ok"]["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|op| op["path"].as_str().unwrap().starts_with("client:/screen"))
+        .map(|op| {
+            assert_eq!(op["op"], "read");
+            op["path"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    paths.sort_by_key(|path| path.ends_with("frame"));
+    paths
+}
+
+#[test]
+fn the_screen_needs_the_read_right_of_every_module() {
+    let mut screen = Screen::new();
+    for (n, (missing, _)) in ALL_READS.iter().enumerate() {
+        let rights: Vec<(&str, &str)> = ALL_READS
+            .iter()
+            .map(|&(module, _)| (module, if module == *missing { "-wx" } else { "rwx" }))
+            .collect();
+        let name = format!("agent-{n}");
+        let mut agent = screen.agent(&name, &rights);
+        assert_eq!(
+            screen_paths(&mut screen, &mut agent, 1),
+            Vec::<String>::new()
+        );
+        for (id, path) in [(2, FRAME), (3, TREE)] {
+            screen.send(&mut agent, id, path);
+            let answer = screen.line(&agent);
+            assert_eq!(
+                code(&answer),
+                "forbidden",
+                "{missing} {path}: {answer:.200}"
+            );
+        }
+        drop(agent.stream.shutdown(std::net::Shutdown::Both));
+        screen.rig.wait_agents(0);
+        screen.draw();
+    }
+    assert_eq!(screen.captures, 0);
+    assert!(!screen.tree_in_output);
+    let recorded = screen.recorded();
+    assert_eq!(recorded.len(), 2 * ALL_READS.len());
+    assert!(
+        recorded
+            .iter()
+            .all(|line| line.0 == "refusal" && line.3 == "forbidden")
+    );
+}
+
+#[test]
+fn the_screen_is_only_read_and_takes_no_body() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_RIGHTS);
+    for (id, op, body, expected) in [
+        (1, "watch", json!({}), "forbidden"),
+        (2, "exec", json!({"op": "read"}), "forbidden"),
+        (3, "read", json!({"scale": 2}), "invalid"),
+    ] {
+        for (n, path) in [FRAME, TREE].into_iter().enumerate() {
+            screen.queue(&mut agent, id * 10 + n as u64, op, path, body.clone());
+            let answer = screen.line(&agent);
+            assert_eq!(code(&answer), expected, "{op} {path}: {answer}");
+        }
+    }
+    assert_eq!(screen.captures, 0);
+}
+
+#[test]
+fn a_right_lost_before_the_answer_drops_the_picture() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    for (id, path) in [(1, FRAME), (2, TREE)] {
+        screen.send(&mut agent, id, path);
+        screen
+            .rig
+            .dirs
+            .settings()
+            .set_module_rights(
+                &AgentName::parse("seer").unwrap(),
+                ControlModule::Chart,
+                ControlRights::NONE,
+            )
+            .unwrap();
+        if path == FRAME {
+            screen.draw();
+            screen.paint(&pixels(4, 3));
+        }
+        let answer = screen.line(&agent);
+        assert_eq!(code(&answer), "forbidden", "{answer:.200}");
+        assert!(answer.get("ok").is_none());
+        screen
+            .rig
+            .dirs
+            .settings()
+            .set_module_rights(
+                &AgentName::parse("seer").unwrap(),
+                ControlModule::Chart,
+                ControlRights::READ,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        screen.recorded(),
+        [
+            lines_of("refusal", "seer", FRAME, "forbidden"),
+            lines_of("refusal", "seer", TREE, "forbidden"),
+        ]
+    );
+}
+
+#[test]
+fn what_changes_while_a_picture_is_encoded_refuses_it() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    // Large, so that it is not encoded within the frame that takes it.
+    let image = pixels(1024, 768);
+    for id in [1, 2] {
+        screen.send(&mut agent, id, FRAME);
+        screen.draw();
+        screen.paint(&image);
+        screen.draw();
+        assert_eq!(screen.arrived(&agent), None);
+        if id == 1 {
+            screen.form(true);
+        } else {
+            screen
+                .rig
+                .dirs
+                .settings()
+                .set_module_rights(
+                    &AgentName::parse("seer").unwrap(),
+                    ControlModule::Screen,
+                    ControlRights::NONE,
+                )
+                .unwrap();
+        }
+        let answer = screen.line(&agent);
+        assert_eq!(code(&answer), "forbidden", "{answer:.200}");
+        screen.form(false);
+        screen.draw();
+    }
+}
+
+#[test]
+fn the_screen_is_forbidden_around_the_connect_form() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    let image = pixels(4, 3);
+
+    // Open when asked.
+    screen.form(true);
+    screen.draw();
+    for (id, path) in [(1, FRAME), (2, TREE)] {
+        screen.send(&mut agent, id, path);
+        assert_eq!(code(&screen.line(&agent)), "forbidden");
+    }
+    assert_eq!(screen.captures, 0);
+    screen.form(false);
+    screen.draw();
+
+    // Opened between the request and the painting.
+    screen.send(&mut agent, 3, FRAME);
+    screen.form(true);
+    screen.draw();
+    screen.paint(&image);
+    assert_eq!(code(&screen.line(&agent)), "forbidden");
+    screen.form(false);
+    screen.draw();
+
+    // Closed, but the frame that was captured still drew it.
+    screen.send(&mut agent, 4, FRAME);
+    screen.form(true);
+    screen.draw();
+    screen.form(false);
+    screen.paint(&image);
+    assert_eq!(code(&screen.line(&agent)), "forbidden");
+
+    // Opened after the picture was taken, before it is answered.
+    screen.send(&mut agent, 5, FRAME);
+    screen.draw();
+    screen.paint(&image);
+    screen.form(true);
+    assert_eq!(code(&screen.line(&agent)), "forbidden");
+    screen.form(false);
+    screen.draw();
+
+    // Closed again before the captured frame: nothing of it is in the picture.
+    screen.send(&mut agent, 6, FRAME);
+    screen.form(true);
+    screen.form(false);
+    screen.draw();
+    screen.paint(&image);
+    assert_picture(&screen.line(&agent), &image);
+}
+
+#[test]
+fn the_token_is_in_no_tree_once_the_connect_form_closed() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.form(true);
+    screen.rig.app.state_mut().connect_token_input = "secret-gateway-token".to_owned();
+    screen.draw();
+    screen.draw();
+    screen.form(false);
+    screen.send(&mut agent, 1, TREE);
+    let answer = screen.line(&agent);
+    let (texts, _) = tree_of(&answer);
+    assert!(!texts.is_empty());
+    assert!(!answer.to_string().contains("secret-gateway-token"));
+    assert!(!texts.iter().any(|text| text.contains("Connect to Gateway")));
+}
+
+#[test]
+fn a_hidden_or_minimized_window_has_no_picture_and_has_one_again_when_shown() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    let image = pixels(4, 3);
+
+    // Hidden: only the logic runs, and nothing is asked of the painting.
+    for (id, path) in [(1, FRAME), (2, TREE)] {
+        screen.queue(&mut agent, id, "read", path, json!({}));
+        assert_eq!(code(&screen.hidden_line(&agent)), "unavailable");
+    }
+    assert_eq!(screen.captures, 0);
+
+    // Hidden after the picture was asked for: it is withdrawn, and a late one is dropped.
+    screen.draw();
+    screen.send(&mut agent, 3, FRAME);
+    assert_eq!(screen.captures, 1);
+    assert_eq!(code(&screen.hidden_line(&agent)), "unavailable");
+    screen.paint(&image);
+    for _ in 0..5 {
+        screen.draw();
+    }
+    assert_eq!(screen.arrived(&agent), None);
+
+    // Shown again.
+    let answer = screen.picture(&mut agent, 4, &image);
+    assert_picture(&answer, &image);
+    screen.send(&mut agent, 5, TREE);
+    tree_of(&screen.line(&agent));
+
+    // Minimized, as the system says it.
+    let minimized = |screen: &mut Screen, minimized| {
+        screen
+            .input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(minimized);
+        screen.draw();
+    };
+    minimized(&mut screen, true);
+    let captures = screen.captures;
+    for (id, path) in [(6, FRAME), (7, TREE)] {
+        screen.send(&mut agent, id, path);
+        assert_eq!(code(&screen.line(&agent)), "unavailable");
+    }
+    assert_eq!(screen.captures, captures);
+    minimized(&mut screen, false);
+    assert_picture(&screen.picture(&mut agent, 8, &image), &image);
+}
+
+#[test]
+fn a_picture_that_does_not_come_is_withdrawn() {
+    let mut screen = Screen::with_limits(ControlLimits {
+        frame: Duration::from_millis(100),
+        ..ControlLimits::default()
+    });
+    let mut agent = screen.agent("seer", ALL_READS);
+    let started = Instant::now();
+    screen.send(&mut agent, 1, FRAME);
+    assert_eq!(code(&screen.line(&agent)), "unavailable");
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert_eq!(screen.captures, 1);
+    screen.paint(&pixels(2, 2));
+    for _ in 0..5 {
+        screen.draw();
+    }
+    assert_eq!(screen.arrived(&agent), None);
+    let image = pixels(4, 3);
+    assert_picture(&screen.picture(&mut agent, 2, &image), &image);
+    assert_eq!(screen.captures, 2);
+    assert_eq!(
+        screen.recorded(),
+        [
+            lines_of("refusal", "seer", FRAME, "unavailable"),
+            lines_of("outcome", "seer", FRAME, "ok"),
+        ]
+    );
+}
+
+#[test]
+fn agents_share_one_capture_and_a_connection_waits_for_one_picture() {
+    let mut screen = Screen::new();
+    let mut first = screen.agent("seer", ALL_READS);
+    let mut second = screen.agent("other", ALL_READS);
+    screen.queue(&mut first, 1, "read", FRAME, json!({}));
+    screen.queue(&mut second, 1, "read", FRAME, json!({}));
+    screen.draw();
+    // A second one of the same connection, of either kind, while the first waits.
+    for (id, path) in [(2, FRAME), (3, TREE)] {
+        screen.send(&mut first, id, path);
+        let answer = screen.line(&first);
+        assert_eq!((&answer["id"], code(&answer)), (&json!(id), "rate_limited"));
+    }
+    assert_eq!(screen.captures, 1);
+    let image = pixels(4, 3);
+    screen.paint(&image);
+    assert_picture(&screen.line(&first), &image);
+    assert_picture(&screen.line(&second), &image);
+    assert_eq!(screen.captures, 1);
+    // Once it was sent, the next one is taken.
+    assert_picture(&screen.picture(&mut first, 4, &image), &image);
+}
+
+#[test]
+fn a_connection_that_ends_takes_its_picture_with_it() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.send(&mut agent, 1, FRAME);
+    drop(agent.stream.shutdown(std::net::Shutdown::Both));
+    screen.rig.wait_agents(0);
+    screen.draw();
+    screen.paint(&pixels(4, 3));
+    screen.draw();
+    assert_eq!(
+        screen.recorded(),
+        [lines_of("refusal", "seer", FRAME, "unavailable")]
+    );
+    let mut agent = screen.agent("other", ALL_READS);
+    let image = pixels(4, 3);
+    assert_picture(&screen.picture(&mut agent, 1, &image), &image);
+    assert_eq!(screen.captures, 2);
+}
+
+#[test]
+fn accessibility_is_on_after_a_tree_only_if_it_was_before() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    assert!(!screen.tree_in_output);
+    for id in [1, 2] {
+        screen.queue(&mut agent, id, "read", TREE, json!({}));
+        let (texts, _) = tree_of(&screen.line(&agent));
+        assert!(texts.iter().any(|text| text == "Panic close SIM-001"));
+        screen.draw();
+        assert!(!screen.tree_in_output, "left on");
+    }
+    // A screen reader uses it.
+    screen.rig.ctx.enable_accesskit();
+    screen.draw();
+    assert!(screen.tree_in_output);
+    screen.send(&mut agent, 3, TREE);
+    tree_of(&screen.line(&agent));
+    screen.draw();
+    assert!(screen.tree_in_output, "turned off under a screen reader");
+}
+
+/// Something else in the first pass of a frame asks for a second one.
+fn discards_the_first_pass(ctx: &egui::Context) {
+    if ctx.current_pass_index() == 0 {
+        ctx.request_discard("the test");
+    }
+}
+
+#[test]
+fn a_screen_reader_that_starts_is_not_turned_off_after_a_frame_of_two_passes() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    // One before, so that what reads the tree is there from the first pass of a frame.
+    screen.send(&mut agent, 1, TREE);
+    tree_of(&screen.line(&agent));
+    screen.draw();
+    screen.queue(&mut agent, 2, "read", TREE, json!({}));
+    // Taken in the first pass; the second one is the last of the frame.
+    screen.draw_with(discards_the_first_pass, |_| {});
+    // A screen reader starts before the next frame.
+    screen.rig.ctx.enable_accesskit();
+    tree_of(&screen.line(&agent));
+    screen.draw();
+    assert!(screen.tree_in_output, "turned off under a screen reader");
+}
+
+#[test]
+fn a_tree_is_never_that_of_a_pass_that_is_not_shown() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.rig.ctx.enable_accesskit();
+    screen.draw();
+    screen.queue(&mut agent, 1, "read", TREE, json!({}));
+    screen.draw_with(discards_the_first_pass, |ui| {
+        if ui.ctx().current_pass_index() == 1 {
+            ui.label("shown pass");
+        }
+    });
+    let (texts, _) = tree_of(&screen.line(&agent));
+    assert!(texts.iter().any(|text| text == "shown pass"), "{texts:?}");
+}
+
+#[test]
+fn a_tree_of_a_pass_that_drew_the_connect_form_is_forbidden() {
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    // Opened between the request and the pass, and closed before the answer or not.
+    for (id, closed) in [(1, true), (2, false)] {
+        screen.send(&mut agent, id, TREE);
+        assert_eq!(screen.arrived(&agent), None);
+        screen.form(true);
+        screen.draw();
+        if closed {
+            screen.form(false);
+        }
+        let answer = screen.line(&agent);
+        assert_eq!(code(&answer), "forbidden", "{answer:.200}");
+        screen.form(false);
+        screen.draw();
+    }
+}
+
+#[test]
+fn a_waiting_picture_goes_with_an_agent_that_is_no_longer_let_in() {
+    for (case, result) in [
+        ("removed", "forbidden"),
+        ("token", "forbidden"),
+        ("invalid", "settings_invalid"),
+    ] {
+        let mut screen = Screen::new();
+        let mut agent = screen.agent("seer", ALL_READS);
+        screen.send(&mut agent, 1, FRAME);
+        let name = AgentName::parse("seer").unwrap();
+        let settings = screen.rig.dirs.settings();
+        match case {
+            "removed" => settings.remove_agent(&name).unwrap(),
+            "token" => {
+                settings.remove_agent(&name).unwrap();
+                screen.rig.dirs.agent("seer", ALL_READS);
+            }
+            _ => fs::write(settings.path(), "nothing").unwrap(),
+        }
+        screen.draw();
+        screen.paint(&pixels(4, 3));
+        for _ in 0..5 {
+            screen.draw();
+        }
+        screen.rig.closed(&agent);
+        assert_eq!(
+            screen.recorded(),
+            [lines_of("refusal", "seer", FRAME, result)],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn accessibility_is_off_again_after_a_tree_is_withdrawn() {
+    // Hidden.
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.queue(&mut agent, 1, "read", TREE, json!({}));
+    assert_eq!(code(&screen.hidden_line(&agent)), "unavailable");
+    for _ in 0..3 {
+        screen.draw();
+        assert!(!screen.tree_in_output, "left on");
+    }
+
+    // No frame in time: withdrawn in the pass it was turned on for.
+    let mut screen = Screen::with_limits(ControlLimits {
+        frame: Duration::ZERO,
+        ..ControlLimits::default()
+    });
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.send(&mut agent, 1, TREE);
+    assert_eq!(code(&screen.line(&agent)), "unavailable");
+    for _ in 0..3 {
+        screen.draw();
+        assert!(!screen.tree_in_output, "left on");
+    }
+
+    // Its connection ends.
+    let mut screen = Screen::new();
+    let mut agent = screen.agent("seer", ALL_READS);
+    screen.send(&mut agent, 1, TREE);
+    drop(agent.stream.shutdown(std::net::Shutdown::Both));
+    let deadline = Instant::now() + PATIENCE;
+    while screen.rig.app.control_mark() != Some(ControlMark::Open { agents: 0 }) {
+        assert!(Instant::now() < deadline, "not closed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    screen.draw();
+    for _ in 0..3 {
+        screen.draw();
+        assert!(!screen.tree_in_output, "left on");
+    }
+}
+
+#[test]
+fn a_request_that_comes_after_the_capture_was_asked_shares_it() {
+    let mut screen = Screen::new();
+    let mut first = screen.agent("seer", ALL_READS);
+    let mut second = screen.agent("other", ALL_READS);
+    screen.send(&mut first, 1, FRAME);
+    assert_eq!(screen.captures, 1);
+    screen.send(&mut second, 1, FRAME);
+    screen.draw();
+    assert_eq!(screen.captures, 1);
+    let image = pixels(4, 3);
+    screen.paint(&image);
+    assert_picture(&screen.line(&first), &image);
+    assert_picture(&screen.line(&second), &image);
+}
+
+#[test]
+fn a_tree_says_what_the_window_shows() {
+    let mut rig = Rig::new();
+    let token = rig.dirs.agent("seer", ALL_READS);
+    let mut agent = rig.hello(&token);
+    rig.ask(&mut agent, 1, "read", "client:/", json!({}));
+    let events = std::mem::replace(&mut rig.events, mpsc::channel().1);
+    let mut harness = window(rig.app);
+    harness.run();
+    agent.send(2, "read", TREE, json!({}));
+    let deadline = Instant::now() + PATIENCE;
+    let answer: Value = loop {
+        assert!(Instant::now() < deadline, "no tree");
+        harness.step();
+        if let Ok(Event::Line(_, line)) = events.try_recv() {
+            break serde_json::from_str(&line).unwrap();
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+    let (_, nodes) = tree_of(&answer);
+    let button = named(&nodes, "Panic close SIM-001");
+    assert_eq!(button["role"], "button");
+    assert_eq!(button["state"]["disabled"], false);
+    let shown = harness.get_by_label("Panic close SIM-001").rect();
+    let bounds = &button["bounds"];
+    for (key, expected) in [
+        ("x", shown.left()),
+        ("y", shown.top()),
+        ("width", shown.width()),
+        ("height", shown.height()),
+    ] {
+        assert!(
+            (bounds[key].as_f64().unwrap() - f64::from(expected)).abs() < 0.01,
+            "{key}: {bounds} {shown:?}"
+        );
+    }
+    named(&nodes, "Account selector");
+    drop(rig.dirs);
+}
+
+#[test]
+fn a_tree_has_the_dialog_of_the_panic_close() {
+    let mut close = Close::new();
+    let mut agent = close.agent("seer", ALL_READS);
+    let id = close.send(&mut agent, "read", TREE, json!({}));
+    let (before, _) = tree_of(&close.answer(&agent, id));
+    assert!(!before.iter().any(|text| text == "Cancel"));
+    close.click("Panic close SIM-001");
+    close.wait_phase("confirming");
+    close.settle();
+    let id = close.send(&mut agent, "read", TREE, json!({}));
+    let (texts, nodes) = tree_of(&close.answer(&agent, id));
+    named(&nodes, "Cancel");
+    let dialog: Vec<&String> = texts.iter().filter(|text| !before.contains(text)).collect();
+    assert!(
+        dialog.iter().any(|text| text.contains("Close everything")),
+        "{dialog:?}"
+    );
+    assert_eq!(close.posts(), 0);
+}
+
+#[test]
+fn a_confirm_without_x_closes_the_confirmation() {
+    let mut close = Close::new();
+    let mut agent = close.agent("writer", &[("clx", "-w-")]);
+    let value = close.open(&mut agent);
+    assert_eq!(
+        code(&close.exec(&mut agent, confirm_body(A, &value))),
+        "forbidden"
+    );
+    close.wait_phase("idle");
+
+    // Granting `x` afterwards does not bring it back: the same value sends nothing.
+    close.rights("writer", ControlModule::Clx, "-wx");
+    assert_eq!(
+        code(&close.exec(&mut agent, confirm_body(A, &value))),
+        "conflict"
+    );
+    close.settle();
+    assert_eq!(close.phase(), "idle");
+    assert_eq!(close.posts(), 0);
+    assert_eq!(
+        close.recorded("clx_confirm"),
+        [
+            line_of("refusal", "writer", "forbidden"),
+            line_of("refusal", "writer", "conflict")
+        ]
+    );
+}
+
+#[test]
+fn a_confirm_without_the_option_closes_the_confirmation() {
+    let mut close = Close::with(false, ControlLimits::default(), vec2(1440.0, 900.0));
+    let mut agent = close.agent("alpha", CLX_AGENT);
+    let value = close.open(&mut agent);
+    for _ in 0..2 {
+        let answer = close.exec(&mut agent, confirm_body(A, &value));
+        assert_eq!(code(&answer), "forbidden", "{answer}");
+        assert_eq!(close.phase(), "idle");
+    }
+    close.settle();
+    assert_eq!(close.posts(), 0);
+}
+
+#[test]
+fn a_refused_confirm_closes_it_whatever_was_refused() {
+    // A wrong value or account, from an agent that has `x` and from one that has not.
+    for rights in ["rwx", "rw-"] {
+        for (account, wrong) in [(A, true), (B, false)] {
+            let mut close = Close::new();
+            let mut agent = close.agent("alpha", &[("clx", rights)]);
+            let value = close.open(&mut agent);
+            let sent = if wrong { "0".repeat(32) } else { value.clone() };
+            let answer = close.exec(&mut agent, confirm_body(account, &sent));
+            let expected = if rights == "rwx" {
+                "conflict"
+            } else {
+                "forbidden"
+            };
+            assert_eq!(code(&answer), expected, "{rights}: {answer}");
+            assert_eq!(close.phase(), "idle", "{rights}");
+            close.rights("alpha", ControlModule::Clx, "rwx");
+            let answer = close.exec(&mut agent, confirm_body(A, &value));
+            assert_eq!(code(&answer), "conflict", "{answer}");
+            assert_eq!(close.posts(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_confirm_that_is_invalid_or_of_another_changes_nothing() {
+    let mut close = Close::new();
+    let token = close.dirs.agent("writer", &[("clx", "-w-")]);
+    let mut agent = close.connect(&token);
+    let mut second = close.connect(&token);
+    let mut other = close.agent("other", &[("clx", "-w-")]);
+    let value = close.open(&mut agent);
+
+    // Without `x`, a body that is not that of a `confirm` changes nothing.
+    for body in [
+        json!({"op": "confirm", "account": A}),
+        json!({"op": "confirm", "account": A, "confirmation": value, "more": 1}),
+        json!({"op": "confirm", "account": A, "confirmation": 1}),
+    ] {
+        let answer = close.exec(&mut agent, body);
+        assert_eq!(code(&answer), "forbidden", "{answer}");
+        assert_eq!(close.phase(), "confirming");
+    }
+    // Neither does a `confirm` of another agent or connection.
+    for agent in [&mut second, &mut other] {
+        let answer = close.exec(agent, confirm_body(A, &value));
+        assert_eq!(code(&answer), "forbidden", "{answer}");
+        assert_eq!(close.phase(), "confirming");
+    }
+    // With `x`, an invalid body changes nothing either, and the first one still sends.
+    close.rights("writer", ControlModule::Clx, "-wx");
+    let answer = close.exec(&mut agent, json!({"op": "confirm", "account": A}));
+    assert_eq!(code(&answer), "invalid", "{answer}");
+    assert_eq!(close.phase(), "confirming");
+    let answer = close.exec(&mut agent, confirm_body(A, &value));
+    assert_eq!(answer["ok"]["verdict"], "done", "{answer}");
+    assert_eq!(close.posts(), 1);
+
+    // What a person opened is never touched.
+    let mut close = Close::new();
+    let mut agent = close.agent("writer", &[("clx", "-w-")]);
+    close.click("Panic close SIM-001");
+    close.wait_phase("confirming");
+    let answer = close.exec(&mut agent, confirm_body(A, &"0".repeat(32)));
+    assert_eq!(code(&answer), "forbidden", "{answer}");
+    close.settle();
+    assert_eq!(close.phase(), "confirming");
+    assert_eq!(close.posts(), 0);
+}
+
+#[test]
+fn the_confirmation_closes_when_its_agent_loses_x() {
+    let mut close = Close::new();
+    let mut agent = close.agent("alpha", CLX_AGENT);
+    let value = close.open(&mut agent);
+    close.rights("alpha", ControlModule::Clx, "rw-");
+    close.wait_phase("idle");
+    close.rights("alpha", ControlModule::Clx, "rwx");
+    let answer = close.exec(&mut agent, confirm_body(A, &value));
+    assert_eq!(code(&answer), "conflict", "{answer}");
+    assert_eq!(close.posts(), 0);
+
+    // While the settings are read, the `open` that waits is told.
+    let release = close.gateway.hold_settings();
+    let open = close.send(&mut agent, "exec", CLX, open_body(A));
+    close.wait_phase("reading");
+    close.rights("alpha", ControlModule::Clx, "rw-");
+    let answer = close.answer(&agent, open);
+    assert_eq!(code(&answer), "conflict", "{answer}");
+    assert_eq!(close.phase(), "idle");
+    drop(release);
+}
+
+#[test]
+fn a_confirmation_opened_without_the_means_to_confirm_stays() {
+    // Without `x` at the opening: an unrelated change, `x` granted, and `x` taken back.
+    let mut close = Close::new();
+    let mut agent = close.agent("writer", &[("clx", "-w-")]);
+    close.open(&mut agent);
+    for (module, bits) in [
+        (ControlModule::Session, "r--"),
+        (ControlModule::Clx, "-wx"),
+        (ControlModule::Clx, "-w-"),
+    ] {
+        close.rights("writer", module, bits);
+        close.settle();
+        assert_eq!(close.phase(), "confirming", "{module:?} {bits}");
+    }
+    // Without `--control-clx`.
+    let mut close = Close::with(false, ControlLimits::default(), vec2(1440.0, 900.0));
+    let mut agent = close.agent("alpha", CLX_AGENT);
+    close.open(&mut agent);
+    close.rights("alpha", ControlModule::Clx, "rw-");
+    close.settle();
+    assert_eq!(close.phase(), "confirming");
+    assert_eq!(close.posts(), 0);
+}
+
+/// What happens to the agent while its `exec` waits for the `dispatched` line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Revoked(ControlModule, &'static str),
+    Removed,
+    Disconnected,
+}
+
+/// Lets `held` go once `how` happened to the agent `name`, while the window waits for the record.
+fn meanwhile(
+    settings: PathBuf,
+    name: &str,
+    how: Meanwhile,
+    stream: &UnixStream,
+    held: fs::File,
+) -> thread::JoinHandle<()> {
+    let name = AgentName::parse(name).unwrap();
+    let stream = stream.try_clone().unwrap();
+    thread::spawn(move || {
+        let file = ControlSettingsFile::new(settings);
+        thread::sleep(Duration::from_millis(200));
+        match how {
+            Meanwhile::Revoked(module, bits) => file
+                .set_module_rights(&name, module, ControlRights::parse(bits).unwrap())
+                .unwrap(),
+            Meanwhile::Removed => file.remove_agent(&name).unwrap(),
+            Meanwhile::Disconnected => stream.shutdown(std::net::Shutdown::Both).unwrap(),
+        }
+        // The server has read the end of the connection before the record is let go.
+        thread::sleep(Duration::from_millis(100));
+        drop(held);
+    })
+}
+
+#[test]
+fn a_right_lost_while_the_record_is_waited_for_changes_nothing() {
+    for apply in [false, true] {
+        let module = if apply {
+            // A right of the operations of the batch, not that of `apply` itself.
+            ControlModule::Chart
+        } else {
+            ControlModule::Session
+        };
+        for how in [
+            Meanwhile::Revoked(module, "r--"),
+            Meanwhile::Removed,
+            // A request that was taken and whose connection ended is applied once.
+            Meanwhile::Disconnected,
+        ] {
+            let mut rig = Rig::with_limits(ControlLimits {
+                record: PATIENCE,
+                ..ControlLimits::default()
+            });
+            let token = rig.dirs.agent(
+                "helper",
+                &[("session", "rw-"), ("workspace", "rw-"), ("chart", "rw-")],
+            );
+            let mut agent = rig.hello(&token);
+            rig.wait_agents(1);
+            let (path, body, operation) = if apply {
+                let id = view_id_of(&rig.app, "chart");
+                (
+                    rig.app.state().workspace.path.clone(),
+                    json!({"op": "apply", "ops": [{"op": "set_view", "id": id,
+                        "settings": {"bars": {"type": "time", "size": "15m"}}}]}),
+                    "apply",
+                )
+            } else {
+                (SESSION.to_owned(), select(SIM_2), "select_account")
+            };
+            let before = rig.app.state().workspace.clone();
+            rig.record();
+            let held = rig.hold_record();
+            agent.send(1, "exec", &path, body);
+            rig.wait_queued(1);
+            let settings = rig.dirs.settings().path().to_owned();
+            let other = meanwhile(settings, "helper", how, &agent.stream, held);
+            rig.app.run_logic(&rig.ctx);
+            other.join().unwrap();
+
+            let expected = match how {
+                Meanwhile::Revoked(..) => {
+                    let answer = rig.line(&agent);
+                    assert_eq!(code(&answer), "forbidden", "{operation}: {answer}");
+                    "forbidden"
+                }
+                Meanwhile::Removed => {
+                    rig.closed(&agent);
+                    "forbidden"
+                }
+                Meanwhile::Disconnected => "ok",
+            };
+            let changed = how == Meanwhile::Disconnected;
+            if apply {
+                assert_eq!(
+                    rig.app.state().workspace != before,
+                    changed,
+                    "{operation} {how:?}"
+                );
+            } else {
+                assert_eq!(
+                    rig.selected(),
+                    Some(if changed { SIM_2 } else { SIM_1 }),
+                    "{how:?}"
+                );
+                assert_eq!(rig.app.state().agent_selected_account(), changed);
+            }
+            let lines: Vec<(Value, Value)> = rig
+                .record()
+                .iter()
+                .filter(|line| line["operation"] == operation)
+                .map(|line| (line["event"].clone(), line["result"].clone()))
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    (json!("dispatched"), json!("dispatched")),
+                    (json!("outcome"), json!(expected))
+                ],
+                "{operation} {how:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_right_lost_while_the_record_is_waited_for_touches_no_panic_close() {
+    for (operation, how) in [
+        ("clx_open", Meanwhile::Revoked(ControlModule::Clx, "r--")),
+        ("clx_open", Meanwhile::Removed),
+        ("clx_cancel", Meanwhile::Revoked(ControlModule::Clx, "r--")),
+        ("clx_cancel", Meanwhile::Removed),
+    ] {
+        let patient = ControlLimits {
+            record: PATIENCE,
+            ..ControlLimits::default()
+        };
+        let mut close = Close::with(true, patient, vec2(1440.0, 900.0));
+        let mut agent = close.agent("alpha", CLX_AGENT);
+        let body = if operation == "clx_cancel" {
+            close.open(&mut agent);
+            cancel_body()
+        } else {
+            open_body(A)
+        };
+        let attempt = close.window.state_mut().clx_mut().attempt();
+        let held = close.hold_record();
+        let id = close.queue(&mut agent, "exec", body);
+        let settings = close.dirs.settings().path().to_owned();
+        let other = meanwhile(settings, "alpha", how, &agent.stream, held);
+        close.visible = false;
+        close.pump();
+        other.join().unwrap();
+
+        if how == Meanwhile::Removed {
+            assert_eq!(close.next(&agent), None);
+        } else {
+            let answer = close.answer(&agent, id);
+            assert_eq!(code(&answer), "forbidden", "{operation}: {answer}");
+        }
+        close.wait_phase("idle");
+        if operation == "clx_open" {
+            // Nothing was started, not even to be closed at once.
+            assert_eq!(close.window.state_mut().clx_mut().attempt(), attempt);
+        }
+        assert_eq!(
+            close.recorded(operation).last(),
+            Some(&line_of("outcome", "alpha", "forbidden")),
+            "{operation} {how:?}"
+        );
+        assert_eq!(close.posts(), 0);
+    }
 }

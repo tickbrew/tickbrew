@@ -1,6 +1,6 @@
 # Control of a running client
 
-Design contract of feature `phase2-control-channel` (`odd/tasks/phase2-control-channel.md`). Status: approved, being built.
+Design contract of feature `phase2-control-channel` (`odd/tasks/phase2-control-channel.md`). Status: built and tested by the maintainer; not published.
 
 An agent, a script or a test reads and drives a running `tickbrew-client` through the same named operations as the
 window. The user decides which agent may do what, module by module, as with files in UNIX.
@@ -29,7 +29,7 @@ Plan 9 and Redox. Until the Gateway serves `workspaces:` (delivery 7 of phase 2)
 
 Socket: `$XDG_RUNTIME_DIR/tickbrew/client-<pid>.sock`, mode `0600` in a directory of mode `0700`, bound as the engine
 binds its own. Without `XDG_RUNTIME_DIR` the client starts without the channel and says why. The peer must have the
-same system user. The socket is removed at the end; a stale one is never followed.
+same system user. The socket is removed when the window closes; one left by a client that was killed is ignored.
 
 ## Permissions
 
@@ -76,7 +76,8 @@ control panel edits these same settings and adds no other rule.
 
 `tickbrew control read PATH`, `watch PATH` and `exec PATH JSON` use a running client; with several, `--client PID` chooses.
 `exec PATH -` takes one body per line of stdin and sends all of them on one connection: the panic close needs it, because its
-confirmation is of the connection that opened it. An `exec` without an answer exits 5 and says `unknown`; it is never sent again.
+confirmation is of the connection that opened it. `read client:/screen/frame --output FILE` writes the PNG to a new file of
+mode `0600`, never over another, and prints the rest. An `exec` without an answer exits 5 and says `unknown`; it is never sent again.
 
 ### What this protects from, and what it does not
 
@@ -143,20 +144,29 @@ Rights of each operation, all `w` unless said:
 - The token of the Gateway is never read or written here. The server address is read with `r` on `session` (it is on the
   status bar), only once it is a valid address, which cannot carry a credential, and never written: an agent cannot send the token to another server.
 - `frame` and `tree` are what the user sees, unmasked. They are `forbidden` while the connect form is open, and
-  `unavailable` with the window hidden. They have no limit of 1 MiB.
+  `unavailable` with the window hidden or minimized, or when no frame comes within 5 s. They have no limit of 1 MiB, but a
+  connection has one of them waiting at most, until it is written; a second is `rate_limited`.
+- `frame` answers `width` and `height` in pixels, `pixels_per_point`, `taken_ns` and `png` in base64. `tree` answers
+  `taken_ns`, `focus`, `root` and `nodes`, parents first. Each node has `id` (a decimal string), `role` (of AccessKit, in
+  snake case), `name`, `value` (the text of a plain label is its value), `state` (`disabled`, `selected`, `toggled`,
+  `expanded`), `bounds` in points from the top left of the window, and `children`. A tooltip is in it only while it
+  is shown.
+- Where the system does not tell that a window is hidden, a frame that is not drawn does. A hidden one is never painted for a picture.
 - **No raw input.** The channel takes no clicks, keys or coordinates: they would reach any button and go around the
-  permissions. A gesture without a named operation is a gap of the module, and is corrected there.
+  permissions. A gesture without a named operation is a gap of the module, and is corrected there. Two have none on purpose:
+  opening the connect form, which is where the person gives the token, and opening the symbol search, whose result is an `apply`.
 
 ## Panic close
 
 - `open {"account":"..."}` names the selected account, or it is `conflict`. It needs the panic close idle. It reads the
   settings of the account and answers when the confirmation is up, also when those settings ask for none. With the
-  window hidden it works the same: the confirmation is drawn when the window is shown.
+  window hidden it works the same, `confirm` included (the maintainer, 2026-12-30): the confirmation is drawn when the
+  window is shown.
 - Its answer carries `confirmation`: 128 random bits, for one use within 30 s, of that agent, attempt, account and
   session, written as 32 hexadecimal digits, with `account` and `expires_ns`. It is in no read, watch, frame, tree or record.
 - `confirm {"account":"...","confirmation":"..."}` checks everything again right before sending: `x`, `--control-clx`,
   the account and the value. Any difference is `conflict` or `forbidden`, nothing is sent, and the confirmation closes.
-  Another agent or connection changes nothing. It answers with the outcome as the window shows it, which can take 30 s.
+  Another agent or connection changes nothing, and neither does an `invalid` body. It answers with the outcome as the window shows it, which can take 30 s.
 - What a person opened, an agent can neither confirm nor cancel; the same between two agents. A person can cancel or
   confirm what an agent opened, and the dialog names the agent. A person who presses CLX always takes the place of an
   agent's confirmation.
@@ -164,7 +174,8 @@ Rights of each operation, all `w` unless said:
   until that took effect. One served between the press and the release of a click is not a tie, and goes first.
 - The confirmation of an agent appears without a gesture of the person. Its button that sends is disabled for 500 ms, and
   the keyboard stays where it was; canceling works at once.
-- The confirmation of an agent closes by itself after 30 s, and at once if the agent disconnects or loses the right.
+- The confirmation of an agent closes by itself after 30 s, and at once if the agent disconnects or loses the right: `w`, or
+  `x` when it could confirm as it opened. An agent with `w` and no `x` may open one, for a person to confirm.
 - An agent dismisses only the result of what it opened.
 - After an agent selects an account, the next CLX of a person asks for confirmation, whatever the settings of the account say.
 - `select_account`, `retry` and an `apply` that touches bindings are `conflict` while the panic close is not idle.
@@ -191,7 +202,7 @@ Rights of each operation, all `w` unless said:
 the settings. Several clients add whole lines under a lock. Each line has time, client, agent, path, operation, rights
 used and result. It has no token, no body and no content.
 
-There is one line per connection and one per refusal. An `exec` has two: `dispatched`, written before it acts, and its
+There is one line per connection, one per refusal and one per picture or tree given; other reads have none. An `exec` has two: `dispatched`, written before it acts, and its
 outcome. It is refused if the first cannot be written within 1 s, and then that line is never written later;
 `dispatched` without outcome reads as unknown. The panic close of the window never depends on the record.
 

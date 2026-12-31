@@ -1,6 +1,5 @@
 //! The operations the channel serves, and the requests as they come on the wire. Anything not
-//! matched by [`resolve`] is `forbidden`, like a path without rights. `client:/screen` (C5) plugs in
-//! here (`Target` + `resolve` + `permitted`) and in `channel.rs`.
+//! matched by [`resolve`] is `forbidden`, like a path without rights.
 
 use serde_json::{Map, Value};
 use tickbrew_client_core::{
@@ -11,6 +10,7 @@ use tickbrew_client_core::{
     },
 };
 
+use super::screen::Picture;
 use crate::{
     rules::OrderFilter,
     state::{Action, AppState, INTERVALS},
@@ -21,6 +21,8 @@ pub(super) const ROOT: &str = "client:/";
 pub(super) const SESSION: &str = "client:/session";
 pub(super) const WINDOW: &str = "client:/window";
 pub(super) const CLX: &str = "client:/clx";
+pub(super) const TREE: &str = "client:/screen/tree";
+pub(super) const FRAME: &str = "client:/screen/frame";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Verb {
@@ -46,6 +48,7 @@ pub(super) enum Target {
     Session,
     Window,
     Clx,
+    Screen(Picture),
     Workspace,
     WorkspaceView(String),
     ClientView { id: String, module: ControlModule },
@@ -157,6 +160,8 @@ const STATIC_SERVED: &[StaticServed] = &[
         Some("close_connect_form"),
         ControlOperation::CloseConnectForm,
     ),
+    static_served(TREE, Verb::Read, None, ControlOperation::ReadScreenTree),
+    static_served(FRAME, Verb::Read, None, ControlOperation::ReadScreenFrame),
     static_served(CLX, Verb::Read, None, ControlOperation::ReadClx),
     static_served(CLX, Verb::Watch, None, ControlOperation::ReadClx),
     static_served(CLX, Verb::Exec, Some("open"), ControlOperation::ClxOpen),
@@ -321,6 +326,8 @@ impl Request {
                 SESSION => Target::Session,
                 WINDOW => Target::Window,
                 CLX => Target::Clx,
+                TREE => Target::Screen(Picture::Tree),
+                FRAME => Target::Screen(Picture::Frame),
                 _ => return None,
             };
             return Some((target, ResolvedOp::Static(s.operation)));

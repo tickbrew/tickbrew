@@ -24,6 +24,7 @@ use super::{
     conn::{Conn, Pending, Refusal, Shared, locked},
     ops::{self, Request, ResolvedOp, Target, Verb},
     record::Recorder,
+    screen::Screen,
     server::{self, Socket},
     session,
     views::{self, ChartSnapshot, ChartWatchState, ViewSourceKey},
@@ -50,6 +51,18 @@ pub(crate) trait Host {
         matches!(self.clx().phase(), Phase::Idle)
     }
     fn user_dragging_or_resizing(&self) -> bool;
+    /// The context that draws the window, for its accessibility tree.
+    fn context(&self) -> Option<&egui::Context> {
+        None
+    }
+    /// Whether the system says that the window is minimized or covered.
+    fn window_reported_hidden(&self) -> bool {
+        false
+    }
+    /// Whether the frame before this one was not drawn: how a hidden window is known where the system does not say.
+    fn window_undrawn(&self) -> bool {
+        false
+    }
     /// Whether the input of this frame has a press or release of the pointer, a key press or an accessibility
     /// action: what a person does with them takes effect when the frame is drawn, after the queue is served.
     fn person_acts(&self) -> bool {
@@ -466,6 +479,7 @@ impl PublishCache {
 pub(crate) struct Channel {
     pub(super) shared: Arc<Shared>,
     runtime: Option<tokio::runtime::Runtime>,
+    pub(super) screen: Screen,
     socket: Socket,
     /// The settings as last read, or why they could not be.
     pub(super) settings: Result<SettingsSnapshot, String>,
@@ -484,8 +498,8 @@ fn read_target(
 ) -> Option<Value> {
     match target {
         Target::Root => Some(ops::permitted(grant, state, control_clx)),
-        // It is of the panic close, not of the state: see `Channel::one`.
-        Target::Clx => None,
+        // Not of the state: see `Channel::one`.
+        Target::Clx | Target::Screen(_) => None,
         Target::Session => Some(session::state_of(state)),
         Target::Window => Some(window::state_of(state)),
         Target::Workspace => Some(workspace::document_of(state)),
@@ -678,6 +692,7 @@ impl Channel {
             socket,
             settings,
             watches: Vec::new(),
+            screen: Screen::default(),
             cache: PublishCache::default(),
             close: AgentClose::new(options.clx),
         })
@@ -709,6 +724,13 @@ impl Channel {
 
     pub(crate) fn queued(&self) -> usize {
         self.shared.queued()
+    }
+
+    /// Runs `work`, which takes long, away from the UI thread.
+    pub(super) fn off_the_window(&self, work: impl FnOnce() + Send + 'static) {
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn_blocking(work);
+        }
     }
 
     pub(crate) fn has_watches(&self) -> bool {
@@ -763,6 +785,7 @@ impl Channel {
         let began = Instant::now();
         // Before the queue: what a person or the Gateway did since the last frame.
         let mut applied = self.follow_clx(host);
+        self.follow_screen(host);
         let limits = &self.shared.limits;
         let (most, time) = (limits.frame_requests.max(1), limits.frame_time);
         // A person wins a tie: the `confirm` of an agent waits for what they did to take effect.
@@ -816,7 +839,8 @@ impl Channel {
             ResolvedOp::Apply => self.exec_apply(&conn, &request, &grant, host),
             ResolvedOp::Static(operation) => {
                 let rights = required_rights(operation);
-                if check_operation(&grant, operation).is_err() {
+                let confirm = operation == ControlOperation::ClxConfirm;
+                if check_operation(&grant, operation).is_err() || (confirm && !self.close.allowed) {
                     self.shared.turn_down_with(
                         &conn,
                         &request,
@@ -824,17 +848,7 @@ impl Channel {
                         rights,
                         Refusal::FORBIDDEN,
                     );
-                    return false;
-                }
-                if operation == ControlOperation::ClxConfirm && !self.close.allowed {
-                    self.shared.turn_down_with(
-                        &conn,
-                        &request,
-                        record_op,
-                        rights,
-                        Refusal::FORBIDDEN,
-                    );
-                    return false;
+                    return confirm && self.close_on_refused_confirm(&conn, &request, host);
                 }
                 match request.verb {
                     Verb::Exec if target == Target::Clx => {
@@ -855,6 +869,12 @@ impl Channel {
                     }
                     Verb::Watch => {
                         self.add_watch(conn, request.id, target, operation, host.state());
+                        false
+                    }
+                    Verb::Read if matches!(target, Target::Screen(_)) => {
+                        if let Target::Screen(picture) = target {
+                            self.take_screen(conn, request, picture, host);
+                        }
                         false
                     }
                     Verb::Read => {
@@ -885,6 +905,30 @@ impl Channel {
                 }
             }
         }
+    }
+
+    /// The rights of the agent of `conn` as the settings have them now, for an `exec` about to act: the wait for
+    /// its `dispatched` line may have been long. Refused when the settings closed the connection meanwhile; one that
+    /// only ended is still applied once (`docs/client-control.md` § Order and lost requests).
+    fn grant_now(&mut self, conn: &Conn) -> Result<AgentGrant, Refusal> {
+        self.refresh();
+        grant(&self.settings, conn).cloned().ok_or_else(|| {
+            Refusal::new(
+                closing_result(&self.settings),
+                "the right to the operation was lost",
+            )
+        })
+    }
+
+    /// [`Self::grant_now`], if it still has the rights of `operation`.
+    pub(super) fn still_allowed(
+        &mut self,
+        conn: &Conn,
+        operation: ControlOperation,
+    ) -> Result<AgentGrant, Refusal> {
+        let grant = self.grant_now(conn)?;
+        check_operation(&grant, operation).map_err(|_| Refusal::FORBIDDEN)?;
+        Ok(grant)
     }
 
     fn add_watch(
@@ -921,7 +965,7 @@ impl Channel {
                     st,
                 )
             }
-            Target::Root => return,
+            Target::Root | Target::Screen(_) => return,
         };
         self.watches.push(Watch {
             conn,
@@ -970,6 +1014,11 @@ impl Channel {
         let Some(owed) = self.shared.dispatch(conn, request, record_op, rights) else {
             return false;
         };
+        if let Err(refusal) = self.still_allowed(conn, operation) {
+            owed.settle(refusal.result);
+            conn.refuse(request.id, refusal);
+            return false;
+        }
         if !host.apply(action, &Author::Agent(conn.agent.clone())) {
             let refusal = Refusal::new(
                 RecordResult::Invalid,
@@ -1103,6 +1152,15 @@ impl Channel {
         else {
             return false;
         };
+        let allowed = self.grant_now(conn).and_then(|grant| {
+            check_apply_rights(&grant, &host.state().workspace, &ops)
+                .map_err(|_| Refusal::FORBIDDEN)
+        });
+        if let Err(refusal) = allowed {
+            owed.settle(refusal.result);
+            conn.refuse(request.id, refusal);
+            return false;
+        }
         host.apply(
             Action::ApplyWorkspace { ops },
             &Author::Agent(conn.agent.clone()),
@@ -1338,6 +1396,10 @@ impl Drop for Channel {
         let connections = locked(&self.shared.connections).clone();
         for conn in connections {
             self.shared.close(&conn, RecordResult::Unavailable);
+        }
+        for (conn, request) in self.screen.take_all() {
+            self.shared
+                .record_refusal(&conn, &request, RecordResult::Unavailable);
         }
         clx::at_the_end(&mut self.close);
         if let Some(runtime) = self.runtime.take() {
@@ -1596,6 +1658,70 @@ mod tests {
         assert!(conn.admit(1, false).is_err(), "its last line still waits");
         assert_eq!(line(&conn), json!({"id": 1, "closed": "lagged"}));
         conn.admit(1, false).unwrap();
+    }
+
+    #[test]
+    fn a_connection_has_one_picture_waiting_until_it_is_written() {
+        let rig = rig();
+        let conn = rig.let_in();
+        conn.admit(1, false).unwrap();
+        assert!(conn.claim_screen(1));
+        assert!(!conn.claim_screen(2));
+        conn.answer_screen(1, r#"{"png":""}"#);
+        assert!(!conn.claim_screen(2), "it waits to be written");
+        assert_eq!(line(&conn), json!({"id": 1, "ok": {"png": ""}}));
+        assert!(!conn.claim_screen(2), "it is being written");
+        conn.sent();
+        assert!(conn.claim_screen(2));
+        // A refusal frees it too.
+        conn.admit(2, false).unwrap();
+        conn.refuse(2, Refusal::FORBIDDEN);
+        assert!(conn.claim_screen(3));
+    }
+
+    #[test]
+    fn a_refusal_that_reuses_the_id_of_a_picture_being_written_does_not_free_the_limit() {
+        let rig = rig();
+        let conn = rig.let_in();
+        conn.admit(1, false).unwrap();
+        assert!(conn.claim_screen(1));
+        conn.answer_screen(1, "{}");
+        line(&conn);
+        // Its id is free once it was taken to be written.
+        conn.admit(1, false).unwrap();
+        assert!(!conn.claim_screen(1));
+        conn.refuse(1, Refusal::FORBIDDEN);
+        assert!(!conn.claim_screen(2), "a second picture would be queued");
+        conn.sent();
+        assert!(conn.claim_screen(2));
+    }
+
+    #[test]
+    fn a_picture_that_is_not_read_leaves_the_other_lines_their_own_limits() {
+        let rig = rig();
+        let conn = rig.let_in();
+        conn.admit(1, false).unwrap();
+        assert!(conn.claim_screen(1));
+        conn.answer_screen(1, &json!("x".repeat(2 * 1024 * 1024)).to_string());
+        let room = |conn: &Conn| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_millis(20), conn.room())
+                        .await
+                        .is_ok()
+                })
+        };
+        assert!(room(&conn), "no more requests would be read");
+        conn.admit(2, true).unwrap();
+        assert!(conn.event(2, &json!({}), 4), "the watch would lag");
+        // The others have their limit of bytes as before.
+        conn.admit(3, false).unwrap();
+        conn.answer(3, json!("x".repeat(2 * 1024 * 1024)));
+        assert!(!room(&conn));
+        assert!(!conn.event(2, &json!({}), 4));
     }
 
     #[test]

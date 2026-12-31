@@ -56,6 +56,8 @@ struct Opened {
     /// The connection that opened it, and the only one that confirms it.
     conn: Arc<Conn>,
     attempt: u64,
+    /// The agent could confirm it when it opened it (`x` and `--control-clx`): losing `x` then closes it.
+    could_confirm: bool,
     /// When it closes by itself.
     deadline: Instant,
     stage: Stage,
@@ -348,6 +350,11 @@ impl Channel {
         else {
             return false;
         };
+        if let Err(lost) = self.still_allowed(conn, operation) {
+            owed.settle(lost.result);
+            conn.refuse(request.id, lost);
+            return false;
+        }
         if !host.apply(Action::Clx(change), &author) {
             owed.settle(refusal.result);
             conn.refuse(request.id, refusal);
@@ -392,6 +399,14 @@ impl Channel {
         else {
             return false;
         };
+        let grant = match self.still_allowed(conn, OPERATION) {
+            Ok(grant) => grant,
+            Err(lost) => {
+                owed.settle(lost.result);
+                conn.refuse(request.id, lost);
+                return false;
+            }
+        };
         if !host.apply(Action::Clx(ClxChange::Start), &author) {
             owed.settle(BUSY.result);
             conn.refuse(request.id, BUSY);
@@ -401,6 +416,8 @@ impl Channel {
         self.close.opened = Some(Opened {
             conn: Arc::clone(conn),
             attempt: host.clx().attempt(),
+            could_confirm: self.close.allowed
+                && grant.has(ControlModule::Clx, ControlRight::Execute),
             deadline: Instant::now() + wait,
             stage: Stage::Reading {
                 id: request.id,
@@ -439,6 +456,7 @@ impl Channel {
             attempt,
             deadline,
             stage: Stage::Up { value, .. },
+            ..
         }) = &self.close.opened
         else {
             return Err(NOT_YOURS);
@@ -466,6 +484,29 @@ impl Channel {
         }
     }
 
+    /// Whether the confirmation of `conn` is up.
+    fn has_confirmation(&self, conn: &Arc<Conn>) -> bool {
+        self.close.opened.as_ref().is_some_and(|opened| {
+            Arc::ptr_eq(&opened.conn, conn) && matches!(opened.stage, Stage::Up { .. })
+        })
+    }
+
+    /// A `confirm` refused for its right or for `--control-clx`, before [`Self::confirm`] saw it: the confirmation
+    /// of its connection closes with it. A body that is not that of a `confirm`, another connection and what a
+    /// person opened change nothing. Says whether it closed one.
+    pub(super) fn close_on_refused_confirm(
+        &mut self,
+        conn: &Arc<Conn>,
+        request: &Request,
+        host: &mut dyn Host,
+    ) -> bool {
+        if request.clx(ControlOperation::ClxConfirm).is_none() || !self.has_confirmation(conn) {
+            return false;
+        }
+        self.give_up(Refusal::FORBIDDEN, host);
+        true
+    }
+
     /// Sends the panic close of the confirmation of `conn`. Whatever it answers, that confirmation is used up.
     fn confirm(
         &mut self,
@@ -476,10 +517,7 @@ impl Channel {
         host: &mut dyn Host,
     ) -> bool {
         const OPERATION: ControlOperation = ControlOperation::ClxConfirm;
-        let owns = self.close.opened.as_ref().is_some_and(|opened| {
-            Arc::ptr_eq(&opened.conn, conn) && matches!(opened.stage, Stage::Up { .. })
-        });
-        if !owns {
+        if !self.has_confirmation(conn) {
             self.turn_down_clx(conn, request, OPERATION, NOT_YOURS);
             return false;
         }
@@ -569,7 +607,16 @@ impl Channel {
             return changed;
         };
         let reading = matches!(opened.stage, Stage::Reading { .. });
-        let held = self.holds(&opened.conn, ControlRight::Write, conflict(LOST_RIGHT));
+        let lost = conflict(LOST_RIGHT);
+        let held = self
+            .holds(&opened.conn, ControlRight::Write, lost)
+            .and_then(|()| {
+                if opened.could_confirm {
+                    self.holds(&opened.conn, ControlRight::Execute, lost)
+                } else {
+                    Ok(())
+                }
+            });
         let end = if host.clx().unsent() != Some(opened.attempt) {
             // A person took its place, or it was cancelled, or the account or the session changed.
             Some(conflict("the attempt ended before its confirmation was up"))

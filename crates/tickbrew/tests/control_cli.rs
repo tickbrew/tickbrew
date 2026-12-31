@@ -443,6 +443,33 @@ impl Client {
         done(self.until(|| ended.try_recv().ok()))
     }
 
+    /// Runs `command` while frames are drawn, each picture they ask for answered with `image`.
+    fn drawing(&mut self, command: Command, image: &Arc<egui::ColorImage>) -> Done {
+        let child = piped(command);
+        let (sender, ended) = mpsc::channel();
+        thread::spawn(move || sender.send(child.wait_with_output().unwrap()));
+        let started = Instant::now();
+        loop {
+            if let Ok(output) = ended.try_recv() {
+                return done(output);
+            }
+            assert!(started.elapsed() < PATIENCE, "no answer");
+            let app = &mut self.app;
+            let mut output = self
+                .ctx
+                .run_ui(egui::RawInput::default(), |ui| app.render_ui(ui));
+            for viewport in output.viewport_output.values_mut() {
+                for command in viewport.commands.drain(..) {
+                    if let egui::ViewportCommand::Screenshot(callback) = command {
+                        callback.complete(Arc::clone(image));
+                    }
+                }
+            }
+            output.drop_without_applying_deltas();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn selected(&self) -> Option<&str> {
         self.app.state().selected_account.as_deref()
     }
@@ -1078,4 +1105,125 @@ fn a_socket_that_is_not_safe_gets_no_token() {
     assert_eq!(open.code, 4, "{}", open.err);
     assert!(open.err.contains("private directory"), "{}", open.err);
     assert!(listener.accept().is_err(), "the link was followed");
+}
+
+#[test]
+fn the_picture_of_the_window_is_written_to_a_private_file_and_never_over_one() {
+    let dirs = Dirs::new();
+    let token = dirs.agent(
+        "seer",
+        &[
+            ("workspace", "r--"),
+            ("chart", "r--"),
+            ("watchlist", "r--"),
+            ("positions", "r--"),
+            ("orders", "r--"),
+            ("account", "r--"),
+            ("clx", "r--"),
+            ("session", "r--"),
+            ("screen", "r--"),
+        ],
+    );
+    let mut client = Client::start(&dirs);
+    let picture = dirs.root.path().join("window.png");
+    let path = picture.to_str().unwrap();
+    const FRAME: &str = "client:/screen/frame";
+
+    let image = Arc::new(egui::ColorImage::filled([3, 2], egui::Color32::RED));
+    let command = dirs.command(&["read", FRAME, "--output", path], Some(&token));
+    let written = client.drawing(command, &image);
+    assert_eq!((written.code, written.err.as_str()), (0, ""));
+    let rest = written.json();
+    let mut keys: Vec<&str> = rest
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["height", "pixels_per_point", "taken_ns", "width"]);
+    assert_eq!((&rest["width"], &rest["height"]), (&json!(3), &json!(2)));
+    let png = fs::read(&picture).unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    assert_eq!(mode(&picture), 0o600);
+
+    // Never over a file that is there: nothing is asked and nothing is changed.
+    fs::write(&picture, "mine").unwrap();
+    let again = client.run(&dirs, &["read", FRAME, "--output", path], &token);
+    assert_eq!((again.code, again.out.as_str()), (2, ""));
+    assert!(
+        again.err.contains("--output never writes over a file"),
+        "{}",
+        again.err
+    );
+    assert_eq!(fs::read_to_string(&picture).unwrap(), "mine");
+
+    // Not through a link to nowhere either.
+    let link = dirs.root.path().join("link.png");
+    let nowhere = dirs.root.path().join("nowhere.png");
+    std::os::unix::fs::symlink(&nowhere, &link).unwrap();
+    let args = ["read", FRAME, "--output", link.to_str().unwrap()];
+    let refused = client.run(&dirs, &args, &token);
+    assert_eq!((refused.code, refused.out.as_str()), (2, ""));
+    assert!(!nowhere.exists());
+    assert_eq!(fs::read_link(&link).unwrap(), nowhere);
+
+    // A write that fails leaves nothing: here the program may write no more than one block to a file.
+    let cut = dirs.root.path().join("cut.png");
+    let args = ["read", FRAME, "--output", cut.to_str().unwrap()];
+    let program = dirs.command(&args, Some(&token));
+    let mut limited = Command::new("sh");
+    limited
+        .args(["-c", r#"trap "" XFSZ; ulimit -f 1; exec "$@""#, "sh"])
+        .arg(program.get_program())
+        .args(program.get_args())
+        .env_clear()
+        .envs(
+            program
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
+        .stdin(Stdio::null());
+    let noise = (0..256 * 256u32)
+        .map(|i| {
+            let [r, g, b, _] = i.wrapping_mul(2_654_435_761).rotate_left(13).to_le_bytes();
+            egui::Color32::from_rgb(r, g, b)
+        })
+        .collect();
+    let failed = client.drawing(limited, &Arc::new(egui::ColorImage::new([256, 256], noise)));
+    assert_eq!(
+        (failed.code, failed.out.as_str()),
+        (1, ""),
+        "{}",
+        failed.err
+    );
+    assert!(failed.err.contains("cut.png"), "{}", failed.err);
+    assert!(!cut.exists(), "half a picture is left");
+
+    // Only for the picture.
+    let other = dirs.root.path().join("other");
+    let other = other.to_str().unwrap();
+    for args in [
+        ["read", SESSION, "--output", other],
+        ["watch", FRAME, "--output", other],
+    ] {
+        let refused = client.run(&dirs, &args, &token);
+        assert_eq!((refused.code, refused.out.as_str()), (2, ""), "{args:?}");
+        assert!(
+            refused
+                .err
+                .contains("--output is only for read client:/screen/frame"),
+            "{}",
+            refused.err
+        );
+    }
+    let admin = dirs.run(&["agent", "list", "--output", other]);
+    assert_eq!(admin.code, 2);
+    assert!(!Path::new(other).exists());
+    assert!(
+        dirs.run(&["read", "--help"])
+            .out
+            .contains("--output <file>")
+    );
 }

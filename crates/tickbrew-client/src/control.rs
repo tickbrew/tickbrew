@@ -20,6 +20,8 @@ mod ops;
 #[cfg(unix)]
 mod record;
 #[cfg(unix)]
+mod screen;
+#[cfg(unix)]
 mod server;
 #[cfg(unix)]
 mod session;
@@ -52,6 +54,8 @@ pub struct ControlLimits {
     pub clx_opening: Duration,
     /// How long the confirmation of an agent stays, counted from when it is up.
     pub clx_confirmation: Duration,
+    /// For a picture of the window to come, after which the request of it is withdrawn.
+    pub frame: Duration,
 }
 
 impl Default for ControlLimits {
@@ -65,6 +69,7 @@ impl Default for ControlLimits {
             frame_time: Duration::from_millis(20),
             clx_opening: Duration::from_secs(30),
             clx_confirmation: Duration::from_secs(30),
+            frame: Duration::from_secs(5),
         }
     }
 }
@@ -134,6 +139,18 @@ mod unsupported {
             matches!(self.clx().phase(), Phase::Idle)
         }
         fn user_dragging_or_resizing(&self) -> bool;
+        fn person_acts(&self) -> bool {
+            false
+        }
+        fn context(&self) -> Option<&egui::Context> {
+            None
+        }
+        fn window_reported_hidden(&self) -> bool {
+            false
+        }
+        fn window_undrawn(&self) -> bool {
+            false
+        }
         fn apply(&mut self, action: Action, author: &Author) -> bool;
     }
 
@@ -145,6 +162,10 @@ mod unsupported {
             _wake: Arc<dyn Fn() + Send + Sync>,
         ) -> Result<Self, String> {
             Err("the control channel is not supported on this system".to_owned())
+        }
+
+        pub(crate) fn drawn(&mut self, _ctx: &egui::Context, _connect_form: bool) {
+            match *self {}
         }
 
         pub(crate) fn serve(&mut self, _host: &mut dyn Host) -> bool {
