@@ -229,11 +229,14 @@ fn link_cut_again_and_again_sends_no_command_twice_and_ends_every_record() {
             sent
         });
         let _stop = SetOnDrop(&stop);
-        // A submit is taken only over a live link; a `query_command` is also read before that.
+        // A submit is taken only over a live link; a `query_command` is also read before that. A submit of a
+        // severed connection may still be unread by the engine, so wait first for the `hello` of the present
+        // one: the engine has read all of the earlier ones by then.
         let linked = || {
+            wait_until("the engine's hello", || proxy.greeted());
             wait_read(&log, read_count(&log), "a submit read", |l| {
                 l["type"] == "submit_order"
-            })
+            });
         };
 
         // Cuts in time: a few in a few seconds.

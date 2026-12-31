@@ -1,6 +1,6 @@
 # Control of a running client
 
-Design contract of feature `phase2-control-channel` (`odd/tasks/phase2-control-channel.md`). Status: built and tested by the maintainer; not published.
+Design contract of feature `phase2-control-channel` (`odd/tasks/phase2-control-channel.md`). Status: built, tested by the maintainer and merged (#98 to #103).
 
 An agent, a script or a test reads and drives a running `tickbrew-client` through the same named operations as the
 window. The user decides which agent may do what, module by module, as with files in UNIX.

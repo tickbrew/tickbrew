@@ -862,7 +862,7 @@ pub fn gateway_for(socket: &Path) -> Server {
 #[cfg(unix)]
 pub struct Proxy {
     allow: Arc<AtomicBool>,
-    active: Arc<Mutex<Vec<UnixStream>>>,
+    active: Arc<Mutex<Connections>>,
     /// Bytes from the engine after which each new connection is severed (0: never).
     pub budget: Arc<AtomicUsize>,
     /// Connections severed because they spent the budget.
@@ -872,6 +872,15 @@ pub struct Proxy {
     /// Connections refused while cut.
     refused: Arc<AtomicUsize>,
     truncate: Truncate,
+}
+
+/// The connections the proxy has open.
+#[cfg(unix)]
+#[derive(Default)]
+struct Connections {
+    streams: Vec<UnixStream>,
+    /// Whether the engine's `hello` reached the Gateway on the connection taken last, which still carries it.
+    greeted: Arc<AtomicBool>,
 }
 
 #[cfg(unix)]
@@ -908,15 +917,20 @@ impl Proxy {
                     let _ = client.shutdown(Shutdown::Both);
                     continue;
                 };
-                active
-                    .lock()
-                    .unwrap()
-                    .extend([client.try_clone().unwrap(), server.try_clone().unwrap()]);
+                let greeted = Arc::<AtomicBool>::default();
+                {
+                    let mut active = active.lock().unwrap();
+                    active
+                        .streams
+                        .extend([client.try_clone().unwrap(), server.try_clone().unwrap()]);
+                    active.greeted = greeted.clone();
+                }
                 pipe(
                     client.try_clone().unwrap(),
                     server.try_clone().unwrap(),
                     0,
                     severed.clone(),
+                    Arc::default(),
                     Arc::default(),
                 );
                 match truncate.lock().unwrap().take() {
@@ -930,6 +944,7 @@ impl Proxy {
                         budget.load(Ordering::SeqCst),
                         severed.clone(),
                         mute.clone(),
+                        greeted,
                     ),
                 }
             }
@@ -939,9 +954,17 @@ impl Proxy {
 
     /// Severs the open connections; new ones are still taken.
     pub fn drop_all(&self) {
-        for stream in self.active.lock().unwrap().drain(..) {
+        let mut active = self.active.lock().unwrap();
+        active.greeted = Arc::default();
+        for stream in active.streams.drain(..) {
             let _ = stream.shutdown(Shutdown::Both);
         }
+    }
+
+    /// Whether the engine's `hello` crossed the connection taken last and that connection is still open. The
+    /// engine takes one client at a time, so from then on it has read all it will read of the earlier ones.
+    pub fn greeted(&self) -> bool {
+        self.active.lock().unwrap().greeted.load(Ordering::SeqCst)
     }
 
     pub fn cut(&self) {
@@ -983,6 +1006,7 @@ fn pipe(
     budget: usize,
     severed: Arc<AtomicUsize>,
     mute: Arc<AtomicBool>,
+    greeted: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -996,8 +1020,14 @@ fn pipe(
             } else {
                 n.min(budget - passed)
             };
-            if !mute.load(Ordering::SeqCst) && to.write_all(&buf[..take]).is_err() {
-                break;
+            if !mute.load(Ordering::SeqCst) {
+                if to.write_all(&buf[..take]).is_err() {
+                    break;
+                }
+                const HELLO: &[u8] = br#""type":"hello""#;
+                if buf[..take].windows(HELLO.len()).any(|w| w == HELLO) {
+                    greeted.store(true, Ordering::SeqCst);
+                }
             }
             passed += take;
             if budget != 0 && passed >= budget {
@@ -1006,6 +1036,7 @@ fn pipe(
                 break;
             }
         }
+        greeted.store(false, Ordering::SeqCst);
         let _ = to.shutdown(Shutdown::Both);
     });
 }

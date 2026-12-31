@@ -408,6 +408,8 @@ impl Client {
             false,
         );
         options.clx = clx;
+        // A slow disk must not refuse an `exec` here: the record of the program waits 1 s. Below `PATIENCE`.
+        options.limits.record = Duration::from_secs(10);
         let (sender, wakes) = mpsc::channel();
         app.start_control(
             options,
@@ -993,7 +995,9 @@ fn the_panic_close_is_opened_and_confirmed_in_one_session() {
     let mut session = Running::start(&dirs, &["exec", "client:/clx", "-"], &token);
     session.say(&open);
     let opened = session.line(&mut client);
-    let value = opened["confirmation"].as_str().expect("a confirmation");
+    let value = opened["confirmation"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a confirmation, not {opened}"));
     assert!(gateway.posts().is_empty());
     gateway.answer(gateway::Answer::Reply(
         200,
@@ -1010,7 +1014,11 @@ fn the_panic_close_is_opened_and_confirmed_in_one_session() {
     session.say(&json!({"op": "dismiss"}).to_string());
     session.line(&mut client);
     session.say(&open);
-    assert!(session.line(&mut client)["confirmation"].is_string());
+    let reopened = session.line(&mut client);
+    assert!(
+        reopened["confirmation"].is_string(),
+        "a confirmation, not {reopened}"
+    );
     assert!(matches!(
         client.app.clx_mut().phase(),
         Phase::Confirming { .. }

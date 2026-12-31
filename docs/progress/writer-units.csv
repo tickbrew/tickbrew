@@ -112,3 +112,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-30,C5,bounded,batch,claude-sonnet,medium,339,6,316,pass,orchestrator,0,0,0,207eac2,same agent resumed; four corrections and six missing tests
 2026-12-30,C6,delicate,batch,claude-sonnet,high,450,6,168,fail,claude-sonnet,0,0,0,4e2e2a5,corrections after the verifier by a fresh agent; the failure is a race of an older engine test
 2026-12-30,CLX race,bounded,batch,claude-sonnet,medium,149,17,143,pass,orchestrator,0,0,0,,tests only; stopped once because the file it had could not hold a close in flight; published apart
+2026-12-30,link storm race,bounded,batch,claude-sonnet,high,54,10,142,pass,orchestrator,0,0,0,4a6556a,tests only; the cause was shown by forcing the order before correcting it
+2026-12-31,slow record race,bounded,batch,claude-sonnet,medium,12,1,73,pass,claude-sonnet,0,0,0,93f9335,tests only; found by CI in the pull request of L21 and L22; turn skipped for the quota of Gemini
