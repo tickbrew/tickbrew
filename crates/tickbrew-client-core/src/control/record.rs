@@ -18,7 +18,9 @@ use super::{
 
 const MAX_VIEW_ID_LEN: usize = 64;
 const MAX_WORKSPACE_SEGMENT_LEN: usize = 512;
-const HEX_RUN_LIMIT: usize = 64;
+/// A path with this many hex digits in a row may carry the confirmation of a panic close, which has 32, or a token,
+/// which has 64. What the client itself names has fewer: a hyphenated UUID has 12.
+const HEX_RUN_LIMIT: usize = 32;
 
 /// Event class of a control record line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,9 +152,9 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Returns `true` if `text` contains a contiguous run of 64 or more ASCII hex digits
+/// Returns `true` if `text` contains a contiguous run of [`HEX_RUN_LIMIT`] or more ASCII hex digits
 /// (in any letter case) after percent-decoding `%XX` escapes.
-fn contains_hex_run_64(text: &str) -> bool {
+fn contains_hex_run(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     let mut run = 0usize;
@@ -188,7 +190,7 @@ fn is_valid_view_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        && !contains_hex_run_64(id)
+        && !contains_hex_run(id)
 }
 
 fn is_valid_workspace_segment(seg: &str) -> bool {
@@ -199,7 +201,7 @@ fn is_valid_workspace_segment(seg: &str) -> bool {
         && seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%'))
-        && !contains_hex_run_64(seg)
+        && !contains_hex_run(seg)
 }
 
 impl RecordPath {

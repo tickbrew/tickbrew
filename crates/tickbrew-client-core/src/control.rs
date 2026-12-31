@@ -3,6 +3,8 @@
 //! This module contains no UI, socket, or command-line code: `tickbrew-client` and `tickbrew control` share it.
 
 mod paths;
+#[cfg(unix)]
+mod random;
 mod record;
 mod rights;
 mod settings;
@@ -10,6 +12,8 @@ mod settings;
 mod unix_fs;
 
 pub use paths::{ControlPathError, default_record_path, default_settings_path};
+#[cfg(unix)]
+pub use random::secret_random;
 #[cfg(unix)]
 pub use record::LockedRecord;
 pub use record::{

@@ -14,7 +14,11 @@ use tickbrew_client_core::control::{
 };
 use tokio::sync::Notify;
 
-use super::{ControlLimits, ops::Request, record::Recorder};
+use super::{
+    ControlLimits,
+    ops::Request,
+    record::{Outcome, Recorder},
+};
 
 pub(super) const MAX_CONNECTIONS: usize = 8;
 /// Of each connection.
@@ -277,11 +281,37 @@ impl Conn {
     }
 }
 
+/// An `exec` whose `dispatched` line is in the record and whose outcome is still owed. Dropped without one, it
+/// reads as unknown.
+pub(super) struct Owed {
+    outcome: Outcome,
+    agent: AgentName,
+    path: RecordPath,
+    operation: RecordOperation,
+    rights: Vec<RequiredRight>,
+}
+
+impl Owed {
+    pub(super) fn settle(self, result: RecordResult) {
+        self.outcome.write(RecordEntry::outcome(
+            RecordEntry::now_ns(),
+            std::process::id(),
+            self.agent,
+            self.path,
+            self.operation,
+            self.rights,
+            result,
+        ));
+    }
+}
+
 /// A request on its way to the UI thread.
 pub(super) struct Pending {
     pub conn: Arc<Conn>,
     pub request: Request,
     pub deadline: Instant,
+    /// It waited one frame for what a person did in it (see [`Shared::hold_back`]).
+    pub held: bool,
 }
 
 pub(super) struct Shared {
@@ -334,6 +364,18 @@ impl Shared {
         locked(&self.queue).pop_front()
     }
 
+    /// Whether the request at the front stays there for one frame, if `waits` says so of it: once per request. It
+    /// stays first, so it keeps its place among the requests of its connection.
+    pub(super) fn hold_back(&self, waits: impl FnOnce(&Request) -> bool) -> bool {
+        match locked(&self.queue).front_mut() {
+            Some(front) if !front.held && waits(&front.request) => {
+                front.held = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn queued(&self) -> usize {
         locked(&self.queue).len()
     }
@@ -360,6 +402,43 @@ impl Shared {
             .partition(|pending| Arc::ptr_eq(&pending.conn, conn));
         *queue = kept;
         Vec::from(discarded)
+    }
+
+    /// Writes the `dispatched` line of an `exec`, which is applied only once it is there. `None` when it cannot
+    /// be: the request is answered here.
+    pub(super) fn dispatch(
+        &self,
+        conn: &Conn,
+        request: &Request,
+        operation: RecordOperation,
+        rights: Vec<RequiredRight>,
+    ) -> Option<Owed> {
+        let path = RecordPath::parse(&request.path);
+        let dispatched = self.recorder.dispatched(RecordEntry::dispatched(
+            RecordEntry::now_ns(),
+            std::process::id(),
+            conn.agent.clone(),
+            path.clone(),
+            operation,
+            rights.clone(),
+        ));
+        let Some(outcome) = dispatched else {
+            conn.refuse(
+                request.id,
+                Refusal::new(
+                    RecordResult::Unavailable,
+                    "the request could not be recorded, so it was not applied",
+                ),
+            );
+            return None;
+        };
+        Some(Owed {
+            outcome,
+            agent: conn.agent.clone(),
+            path,
+            operation,
+            rights,
+        })
     }
 
     /// The line of the record for a request that is not served (syntactic path/op classification

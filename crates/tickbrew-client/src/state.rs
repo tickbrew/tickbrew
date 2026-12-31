@@ -12,6 +12,7 @@ use tickbrew_client_core::{
 };
 
 use crate::{
+    clx::ClxChange,
     config::{CliConfig, config_base_dir},
     gateway::GatewayEvent,
     layout::{
@@ -204,6 +205,8 @@ pub enum Action {
     ChartFollowLatest {
         view_id: String,
     },
+    /// The panic close, which the window keeps outside this state.
+    Clx(ClxChange),
 }
 
 /// Who asks for a change: the person at the window, or an agent through the control channel.
@@ -650,6 +653,11 @@ impl AppState {
     /// for confirmation, whatever the settings of the account say.
     pub fn agent_selected_account(&self) -> bool {
         self.agent_selected_account
+    }
+
+    /// A person answered the confirmation of their own panic close: they saw which account is selected.
+    pub(crate) fn agent_selection_seen(&mut self) {
+        self.agent_selected_account = false;
     }
 
     pub fn display_clock(&self) -> (jiff::tz::TimeZone, jiff::civil::Date) {
@@ -1881,6 +1889,9 @@ impl AppState {
                     outcome.chart_range = Some(ChartRangeAction::FollowLatest { view_id });
                 }
             }
+
+            // Made by the window, which keeps the panic close.
+            Action::Clx(_) => {}
         }
         outcome
     }

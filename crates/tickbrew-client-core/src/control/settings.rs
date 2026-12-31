@@ -1068,12 +1068,8 @@ fn map_fs_err(err: super::unix_fs::FsCheckError) -> SettingsError {
 
 #[cfg(unix)]
 fn generate_token() -> Result<(AgentToken, AgentTokenDigest), SettingsError> {
-    use ring::rand::{SecureRandom, SystemRandom};
-
-    let rng = SystemRandom::new();
-    let mut raw = [0u8; TOKEN_BYTES_LEN];
-    rng.fill(&mut raw)
-        .map_err(|_| SettingsError::Io(io::Error::other("OS random generator failed")))?;
+    let mut raw: [u8; TOKEN_BYTES_LEN] =
+        super::random::secret_random().map_err(SettingsError::Io)?;
     let digest = AgentTokenDigest::from_token_bytes(&raw);
     let token = AgentToken(encode_lower_hex(&raw));
     // Scrub raw token bytes on the stack.

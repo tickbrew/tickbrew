@@ -104,3 +104,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-30,C2a,delicate,batch,claude-sonnet,high,1448,21,258,pass,gemini-neon,0,0,0,29c2020,
 2026-12-30,C2b,delicate,unit,gemini-neon,high,5101,23,,fail,claude-sonnet,0,3,6,a4ecc26,the first suite failed only in a race of an older test of the guard
 2026-12-30,C2b,delicate,batch,gemini-neon,high,2582,20,,pass,claude-sonnet,0,0,2,75c2741,both minors go to C3; about 4.5% of the weekly Gemini quota
+2026-12-30,C3,delicate,unit,claude-sonnet,high,3383,33,354,pass,gemini-neon,0,1,2,b23d8a2,the writer itself reported three more defects and one of them was older
+2026-12-30,C3,delicate,batch,claude-sonnet,high,1095,22,239,pass,orchestrator,0,0,0,09e2dc6,same agent resumed; seven of seven points

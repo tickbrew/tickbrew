@@ -15,7 +15,7 @@ use tickbrew_client_core::{
 #[cfg(unix)]
 use tickbrew_client_core::control::{
     CONTROL_SETTINGS_SCHEMA, ControlRecord, ControlSettingsFile, RecordError, SettingsError,
-    SettingsLoad, SettingsStamp,
+    SettingsLoad, SettingsStamp, secret_random,
 };
 
 fn req(module: ControlModule, right: ControlRight) -> RequiredRight {
@@ -971,7 +971,48 @@ fn record_path_and_entry_types_cannot_carry_arbitrary_secrets() {
         assert_eq!(RecordPath::parse(bad).to_string(), "<unknown>");
     }
 
-    // Rule 1: any run of 64+ hex characters (after percent-decoding, any case) collapses to <unknown>.
+    // Rule 1: any run of 32+ hex characters (after percent-decoding, any case) collapses to <unknown>: the
+    // confirmation of a panic close has 32, a token 64.
+    let value = "0123456789abcdef0123456789abcdef";
+    let value_pct = format!("%30%31{}", &value[2..]);
+    for leaky in [
+        value.to_owned(),
+        value.to_ascii_uppercase(),
+        value_pct,
+        format!("prefix-{value}-suffix"),
+        format!("x_{value}_y"),
+    ] {
+        for raw in [
+            format!("client:/views/{leaky}"),
+            format!("workspaces:/alice/{leaky}"),
+            format!("workspaces:/{leaky}/main"),
+            format!("workspaces:/alice/main/views/{leaky}"),
+            format!("workspaces:/alice/{leaky}/views/v-01"),
+            format!("workspaces:/{leaky}/main/views/v-01"),
+            format!("client:/{leaky}"),
+        ] {
+            assert_eq!(
+                RecordPath::parse(&raw),
+                RecordPath::unknown(),
+                "leaky path {raw:?} must collapse to <unknown>"
+            );
+        }
+        assert_eq!(RecordPath::client_view(&leaky), None, "{leaky}");
+        assert_eq!(RecordPath::workspace("alice", &leaky), None, "{leaky}");
+        assert_eq!(
+            RecordPath::workspace_view("alice", "main", &leaky),
+            None,
+            "{leaky}"
+        );
+    }
+    // What the client itself makes is kept: view ids are hyphenated UUIDs, and a run of 31 is not the limit.
+    for kept in [
+        "client:/views/01234567-89ab-cdef-0123-456789abcdef".to_owned(),
+        "workspaces:/alice/main/views/ffffffff-ffff-4fff-bfff-ffffffffffff".to_owned(),
+        format!("client:/views/{}", &value[1..]),
+    ] {
+        assert_eq!(RecordPath::parse(&kept).to_string(), kept);
+    }
     let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let token_upper = token.to_ascii_uppercase();
     let token_pct = format!("%30%31{}%65%66", &token[2..62]);
@@ -997,7 +1038,7 @@ fn record_path_and_entry_types_cannot_carry_arbitrary_secrets() {
     assert_eq!(RecordPath::workspace("alice", &token_pct), None);
 
     // Rule 2: user and workspace segments accept up to 512 characters (bounded total length),
-    // while rule 1 still rejects 64+ hex runs inside them.
+    // while rule 1 still rejects 32+ hex runs inside them.
     let encoded_ws_100 = "my%20workspace%20".repeat(6); // 102 chars
     assert!(encoded_ws_100.len() > 64 && encoded_ws_100.len() <= 512);
     let p_100 = format!("workspaces:/alice/{encoded_ws_100}");
@@ -1983,6 +2024,103 @@ mod unix_tests {
             // `major:minor:inode`
             dev_ino.rsplit(':').next().and_then(|ino| ino.parse().ok()) == Some(expected_ino)
         })
+    }
+
+    /// Replaces `path` with a copy of `content` again and again, as an atomic write does, while `body` runs.
+    fn replaced_while(path: &std::path::Path, content: &[u8], body: impl FnOnce()) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let next = path.with_extension("next");
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    write_mode_600(&next, content);
+                    fs::rename(&next, path).unwrap();
+                }
+            });
+            // Also when `body` panics, so that the scope ends.
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _stop = Stop(&done);
+            body();
+        });
+    }
+
+    #[test]
+    fn secret_random_gives_128_or_256_bits_that_do_not_repeat() {
+        let (first, second): ([u8; 16], [u8; 16]) =
+            (secret_random().unwrap(), secret_random().unwrap());
+        assert_ne!(first, second);
+        let long: [u8; 32] = secret_random().unwrap();
+        assert!(long[..16] != long[16..] && long != [0; 32]);
+    }
+
+    #[test]
+    fn a_file_replaced_while_it_is_opened_is_not_taken_for_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config");
+        let path = dir.join("control.json");
+        let settings = ControlSettingsFile::new(path.clone());
+        settings
+            .add_agent(&AgentName::parse("helper").unwrap())
+            .unwrap();
+        let content = fs::read(&path).unwrap();
+        let SettingsLoad::Loaded(expected) = settings.load().unwrap().load else {
+            panic!("the settings were not loaded before the replacing");
+        };
+        // A file replaced without pause may use up every attempt to open it: that refusal, and no other fault.
+        let mut loaded = 0;
+        replaced_while(&path, &content, || {
+            for i in 0..20_000 {
+                match settings.load().unwrap().load {
+                    SettingsLoad::Loaded(document) => {
+                        assert!(document == expected, "load {i}: {document:?}");
+                        loaded += 1;
+                    }
+                    SettingsLoad::Invalid(cause)
+                        if cause == "control settings kept being replaced while it was opened" => {}
+                    other => panic!("load {i}: {other:?}"),
+                }
+            }
+        });
+        assert!(loaded >= 10_000, "only {loaded} loads of 20000");
+        let after = settings.load().unwrap().load;
+        assert!(
+            matches!(&after, SettingsLoad::Loaded(document) if *document == expected),
+            "{after:?}"
+        );
+
+        // The record too: its file is opened for each line.
+        let path = tmp.path().join("state").join("control.jsonl");
+        let record = ControlRecord::new(&path);
+        let line = RecordEntry::refusal(
+            1,
+            std::process::id(),
+            None,
+            None,
+            RecordOperation::Read,
+            vec![],
+            RecordResult::Forbidden,
+        );
+        record.append(&line).unwrap();
+        let mut appended = 0;
+        replaced_while(&path, b"", || {
+            for i in 0..20_000 {
+                match record.append(&line) {
+                    Ok(()) => appended += 1,
+                    Err(RecordError::Invalid(cause))
+                        if cause == "control record kept being replaced while it was opened" => {}
+                    Err(err) => panic!("append {i}: {err}"),
+                }
+            }
+        });
+        assert!(appended >= 10_000, "only {appended} appends of 20000");
+        record.append(&line).unwrap();
     }
 
     #[test]

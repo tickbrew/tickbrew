@@ -146,20 +146,27 @@ Rights of each operation, all `w` unless said:
 ## Panic close
 
 - `open {"account":"..."}` names the selected account, or it is `conflict`. It needs the panic close idle. It reads the
-  settings of the account and answers when the confirmation is on the screen, also when those settings ask for none.
+  settings of the account and answers when the confirmation is up, also when those settings ask for none. With the
+  window hidden it works the same: the confirmation is drawn when the window is shown.
 - Its answer carries `confirmation`: 128 random bits, for one use within 30 s, of that agent, attempt, account and
-  session. It is in no read, watch, frame, tree or record.
+  session, written as 32 hexadecimal digits, with `account` and `expires_ns`. It is in no read, watch, frame, tree or record.
 - `confirm {"account":"...","confirmation":"..."}` checks everything again right before sending: `x`, `--control-clx`,
-  the account and the value. Any difference is `conflict` or `forbidden`, and nothing is sent. It answers with the
-  outcome, which can take 30 s.
+  the account and the value. Any difference is `conflict` or `forbidden`, nothing is sent, and the confirmation closes.
+  Another agent or connection changes nothing. It answers with the outcome as the window shows it, which can take 30 s.
 - What a person opened, an agent can neither confirm nor cancel; the same between two agents. A person can cancel or
   confirm what an agent opened, and the dialog names the agent. A person who presses CLX always takes the place of an
   agent's confirmation.
+- A tie is of the person: a `confirm` that meets a click, a key or an accessibility action in the same frame waits, once,
+  until that took effect. One served between the press and the release of a click is not a tie, and goes first.
+- The confirmation of an agent appears without a gesture of the person. Its button that sends is disabled for 500 ms, and
+  the keyboard stays where it was; canceling works at once.
 - The confirmation of an agent closes by itself after 30 s, and at once if the agent disconnects or loses the right.
 - An agent dismisses only the result of what it opened.
 - After an agent selects an account, the next CLX of a person asks for confirmation, whatever the settings of the account say.
 - `select_account`, `retry` and an `apply` that touches bindings are `conflict` while the panic close is not idle.
 - An unknown outcome is told as unknown, and nothing is sent again.
+- The record says `ok` when it closed what it had to, `unknown`, `unavailable` when nothing was sent, `conflict` when
+  something stayed open, and the code of the Gateway when that refused it.
 
 ## Order and lost requests
 

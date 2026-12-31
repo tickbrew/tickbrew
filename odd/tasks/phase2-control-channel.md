@@ -24,8 +24,8 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
 | C1 | S2, S3 | client core: modules, rights, settings file, record | item 2 | done, Gemini (`77be992`, `fcada06`) |
 | C2a | S1, S6, S7 | client: one function for every change, queue in `logic`, socket, `client:/session` | items 2, 4 | done, Sonnet (`8267fbf`, `29c2020`) |
 | C2b | S4 | client: `workspaces:`, `client:/window`, `client:/views` | item 2 | done, Gemini (`a4ecc26`, `75c2741`) |
-| C3 | S5 | client: panic close | items 2, 4 | in progress; delicate, Sonnet |
-| C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | pending; bounded, Sonnet |
+| C3 | S5 | client: panic close | items 2, 4 | done, Sonnet (`b23d8a2`, `09e2dc6`) |
+| C4 | S3 | `tickbrew control`: administration, and `read`, `watch`, `exec` on a client | item 2 | in progress; bounded, Sonnet |
 | C5 | S8 | client: frame and tree | item 2 | pending; bounded, Sonnet (quota of Gemini, L9) |
 | C6 | all | proofs with the real programs, verifier, close with the maintainer | none | pending |
 
@@ -57,3 +57,7 @@ Contract: `docs/client-control.md`; its § Not in this feature is out of scope.
   - Settled in the contract: what a view answers without data, the limit of bars and the form of its deltas, ranges, unknown ids without `r`.
   - Settled for C3, the contract leaves it open: with the window hidden an agent can also open and confirm the panic close. Told to the maintainer.
   - Gemini has 4.4% of its week until 2027-01-04: it is kept for the review of C3. Beyond that, reviews by a fresh Sonnet sub-agent.
+- **L11 (2026-12-30), the maintainer leaves the session unattended, verbatim**: "Voy a dejar desatendida la terminal, se queda prendido todo con Caffeine ON, si necesitas alguna decisión mía hazmela saber ahora, si no sigue hasta donde consideres pertinente." Told before leaving: the panic close with the window hidden stays allowed until they confirm it; no window is opened on their desktop, so the demonstration of C6 waits for them.
+- **L12 (2026-12-30), C3 written, reviewed and corrected** (`b23d8a2`, `09e2dc6`, Sonnet high). Suite before the review: 2094 passed, 0 failed. Review by Gemini Neon: 0 blockers, 1 major (the value of a confirmation sent inside a path was written to the record), 2 minors; the writer reported three more: a settings file replaced while it is opened was read as invalid and closed every connection (since C1), a tie between a person and an agent in one frame went to the agent, and the dialog of an agent could appear under a click. One batch, read by the orchestrator. Suite at `09e2dc6`: 2102 passed, 0 failed, 13 ignored, Valkey 12 of 12.
+  - Known limit, in the contract: a `confirm` served between the press and the release of a click goes first.
+  - Not tried yet: a real window, and the end of the client with a `confirm` on its way. They go to C6.

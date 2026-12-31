@@ -1,6 +1,6 @@
 //! The operations the channel serves, and the requests as they come on the wire. Anything not
-//! matched by [`resolve`] is `forbidden`, like a path without rights. `client:/clx` (C3) and
-//! `client:/screen` (C5) plug in here (`Target` + `resolve` + `permitted`) and in `channel.rs`.
+//! matched by [`resolve`] is `forbidden`, like a path without rights. `client:/screen` (C5) plugs in
+//! here (`Target` + `resolve` + `permitted`) and in `channel.rs`.
 
 use serde_json::{Map, Value};
 use tickbrew_client_core::{
@@ -20,6 +20,7 @@ use crate::{
 pub(super) const ROOT: &str = "client:/";
 pub(super) const SESSION: &str = "client:/session";
 pub(super) const WINDOW: &str = "client:/window";
+pub(super) const CLX: &str = "client:/clx";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Verb {
@@ -44,6 +45,7 @@ pub(super) enum Target {
     Root,
     Session,
     Window,
+    Clx,
     Workspace,
     WorkspaceView(String),
     ClientView { id: String, module: ControlModule },
@@ -155,7 +157,36 @@ const STATIC_SERVED: &[StaticServed] = &[
         Some("close_connect_form"),
         ControlOperation::CloseConnectForm,
     ),
+    static_served(CLX, Verb::Read, None, ControlOperation::ReadClx),
+    static_served(CLX, Verb::Watch, None, ControlOperation::ReadClx),
+    static_served(CLX, Verb::Exec, Some("open"), ControlOperation::ClxOpen),
+    static_served(CLX, Verb::Exec, Some("cancel"), ControlOperation::ClxCancel),
+    static_served(
+        CLX,
+        Verb::Exec,
+        Some("confirm"),
+        ControlOperation::ClxConfirm,
+    ),
+    static_served(
+        CLX,
+        Verb::Exec,
+        Some("dismiss"),
+        ControlOperation::ClxDismiss,
+    ),
 ];
+
+/// What an agent asks of the panic close. It has no `Debug`: one of them carries a confirmation.
+pub(super) enum ClxRequest<'a> {
+    Open {
+        account: &'a str,
+    },
+    Confirm {
+        account: &'a str,
+        confirmation: &'a str,
+    },
+    Cancel,
+    Dismiss,
+}
 
 fn hex_val(b: u8) -> Option<u8> {
     match b {
@@ -211,12 +242,30 @@ fn open_workspace_pair(workspace_path: &str) -> Option<(String, String)> {
 }
 
 /// One request of an agent.
-#[derive(Debug)]
 pub(super) struct Request {
     pub id: u64,
     pub verb: Verb,
     pub path: String,
     pub body: Map<String, Value>,
+}
+
+impl Request {
+    pub(super) fn is_clx_confirm(&self) -> bool {
+        self.verb == Verb::Exec
+            && self.path == CLX
+            && self.body.get("op").and_then(Value::as_str) == Some("confirm")
+    }
+}
+
+/// Without the body: that of a `confirm` carries the confirmation.
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("id", &self.id)
+            .field("verb", &self.verb)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Request {
@@ -271,6 +320,7 @@ impl Request {
                 ROOT => Target::Root,
                 SESSION => Target::Session,
                 WINDOW => Target::Window,
+                CLX => Target::Clx,
                 _ => return None,
             };
             return Some((target, ResolvedOp::Static(s.operation)));
@@ -427,6 +477,23 @@ impl Request {
         Vec::new()
     }
 
+    /// Parses the body of an `exec` on `client:/clx`. Exact field count is enforced.
+    pub(super) fn clx(&self, operation: ControlOperation) -> Option<ClxRequest<'_>> {
+        let text = |key| self.body.get(key).and_then(Value::as_str);
+        match operation {
+            ControlOperation::ClxOpen if self.body.len() == 2 => Some(ClxRequest::Open {
+                account: text("account")?,
+            }),
+            ControlOperation::ClxConfirm if self.body.len() == 3 => Some(ClxRequest::Confirm {
+                account: text("account")?,
+                confirmation: text("confirmation")?,
+            }),
+            ControlOperation::ClxCancel if self.body.len() == 1 => Some(ClxRequest::Cancel),
+            ControlOperation::ClxDismiss if self.body.len() == 1 => Some(ClxRequest::Dismiss),
+            _ => None,
+        }
+    }
+
     /// Parses the body of a static `exec` into an [`Action`]. Exact field count is enforced.
     pub(super) fn action(&self, target: &Target, operation: ControlOperation) -> Option<Action> {
         match operation {
@@ -542,10 +609,11 @@ fn op_entry(path: &str, verb: Verb, name: Option<&str>) -> Value {
     Value::Object(entry)
 }
 
-/// The operations an agent with `grant` may use now, as `client:/` lists them.
-pub(super) fn permitted(grant: &AgentGrant, state: &AppState) -> Value {
+/// The operations an agent with `grant` may use now, as `client:/` lists them. `clx` is `--control-clx`.
+pub(super) fn permitted(grant: &AgentGrant, state: &AppState, clx: bool) -> Value {
     let mut operations: Vec<Value> = STATIC_SERVED
         .iter()
+        .filter(|served| clx || served.operation != ControlOperation::ClxConfirm)
         .filter(|served| check_operation(grant, served.operation).is_ok())
         .map(|served| op_entry(served.path, served.verb, served.name))
         .collect();
