@@ -2070,16 +2070,30 @@ mod unix_tests {
             .add_agent(&AgentName::parse("helper").unwrap())
             .unwrap();
         let content = fs::read(&path).unwrap();
+        let SettingsLoad::Loaded(expected) = settings.load().unwrap().load else {
+            panic!("the settings were not loaded before the replacing");
+        };
+        // A file replaced without pause may use up every attempt to open it: that refusal, and no other fault.
+        let mut loaded = 0;
         replaced_while(&path, &content, || {
             for i in 0..20_000 {
-                let snapshot = settings.load().unwrap();
-                assert!(
-                    matches!(snapshot.load, SettingsLoad::Loaded(_)),
-                    "load {i}: {:?}",
-                    snapshot.load
-                );
+                match settings.load().unwrap().load {
+                    SettingsLoad::Loaded(document) => {
+                        assert!(document == expected, "load {i}: {document:?}");
+                        loaded += 1;
+                    }
+                    SettingsLoad::Invalid(cause)
+                        if cause == "control settings kept being replaced while it was opened" => {}
+                    other => panic!("load {i}: {other:?}"),
+                }
             }
         });
+        assert!(loaded >= 10_000, "only {loaded} loads of 20000");
+        let after = settings.load().unwrap().load;
+        assert!(
+            matches!(&after, SettingsLoad::Loaded(document) if *document == expected),
+            "{after:?}"
+        );
 
         // The record too: its file is opened for each line.
         let path = tmp.path().join("state").join("control.jsonl");
@@ -2094,13 +2108,19 @@ mod unix_tests {
             RecordResult::Forbidden,
         );
         record.append(&line).unwrap();
+        let mut appended = 0;
         replaced_while(&path, b"", || {
             for i in 0..20_000 {
-                if let Err(err) = record.append(&line) {
-                    panic!("append {i}: {err}");
+                match record.append(&line) {
+                    Ok(()) => appended += 1,
+                    Err(RecordError::Invalid(cause))
+                        if cause == "control record kept being replaced while it was opened" => {}
+                    Err(err) => panic!("append {i}: {err}"),
                 }
             }
         });
+        assert!(appended >= 10_000, "only {appended} appends of 20000");
+        record.append(&line).unwrap();
     }
 
     #[test]
